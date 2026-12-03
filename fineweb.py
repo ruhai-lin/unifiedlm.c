@@ -29,7 +29,11 @@ TOKENS_PER_SHARD = 100_000_000
 
 
 def parquet_files():
-    """Paths of the sample-10BT parquet files in the HuggingFace cache, downloading them if needed."""
+    """Paths of the sample-10BT parquet files: $FINEWEB_PARQUET_DIR if set (a local copy of sample/10BT),
+    otherwise the HuggingFace cache, downloading them if needed."""
+    local = os.environ.get("FINEWEB_PARQUET_DIR")
+    if local:
+        return sorted(glob.glob(os.path.join(local, "*.parquet")))
     root = snapshot_download(repo_id=REPO_ID, repo_type="dataset", allow_patterns=[PATTERN])
     return sorted(glob.glob(os.path.join(root, PATTERN)))
 
@@ -72,9 +76,10 @@ def process_file(args):
     return total
 
 
-def pretokenize(num_workers):
+def pretokenize(num_workers, num_files=None):
+    """num_files: tokenize only the first num_files parquet files (each ~0.75B tokens)."""
     os.makedirs(DATA_DIR, exist_ok=True)
-    files = parquet_files()
+    files = parquet_files()[:num_files]
     with ProcessPoolExecutor(max_workers=num_workers) as executor:
         total = sum(executor.map(process_file, enumerate(files)))
     shards = sorted(glob.glob(os.path.join(DATA_DIR, "*.bin")))
@@ -151,9 +156,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", type=str, choices=["download", "pretokenize"])
     parser.add_argument("-w", "--num_workers", type=int, default=14, help="parallel tokenizer processes (one per parquet file)")
+    parser.add_argument("-n", "--num_files", type=int, default=None, help="tokenize only the first n parquet files")
     args = parser.parse_args()
 
     if args.stage == "download":
         download()
     elif args.stage == "pretokenize":
-        pretokenize(num_workers=args.num_workers)
+        pretokenize(num_workers=args.num_workers, num_files=args.num_files)
