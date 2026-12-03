@@ -33,6 +33,7 @@ import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
 import addressing  # noqa: E402
+import forgetting  # noqa: E402
 from fineweb import DATA_DIR, Task  # noqa: E402
 from model import ModelArgs, UnifiedLM  # noqa: E402
 
@@ -86,17 +87,23 @@ def diagnostics(model, rows):
             srt = r.sort(-1, descending=True).values.cumsum(-1) / mass.clamp_min(1e-12)[..., None]
             a90 = (srt < 0.9).sum(-1).float() + 1
             a99 = (srt < 0.99).sum(-1).float() + 1
-            k = F.pad(r, (0, 0, 1, 0))[:, :-1]
-            rate = layer.log_rate.exp()
-            D = (t[:, None] >= t[None, :]).float() * torch.exp(-rate * (t[:, None] - t[None, :]).clamp(min=0))
-            w = layer._w()
-            n = D @ k
-            out[f"lam/horizon_b{i}"] = 1.0 / -math.expm1(-rate.item())
+            H = forgetting.horizons(layer)
+            if H.numel() > 1:
+                qs = torch.quantile(H.float(), torch.tensor([0.1, 0.5, 0.9], device=H.device))
+                out[f"lam/horizon_b{i}"], out[f"lam/h10_b{i}"], out[f"lam/h90_b{i}"] = qs[1].item(), qs[0].item(), qs[2].item()
+                out[f"fast/share_b{i}"] = float("nan")
+            else:
+                k = F.pad(r, (0, 0, 1, 0))[:, :-1]
+                rate = layer.log_rate.exp()
+                D = (t[:, None] >= t[None, :]).float() * torch.exp(-rate * (t[:, None] - t[None, :]).clamp(min=0))
+                n = D @ k
+                w = layer._w()
+                out[f"lam/horizon_b{i}"] = H.item()
+                out[f"fast/share_b{i}"] = ((r * n / (w + n)).sum(-1) / mass.clamp_min(1e-12)).mean().item()
             out[f"addr/a90_b{i}"] = a90.mean().item()
             out[f"addr/a99_b{i}"] = a99.mean().item()
             out[f"addr/null_b{i}"] = (1 - mass).mean().item()
             out[f"addr/dead_b{i}"] = (r.amax((0, 1)) < 1e-4 * r.amax()).float().mean().item()
-            out[f"fast/share_b{i}"] = ((r * n / (w + n)).sum(-1) / mass.clamp_min(1e-12)).mean().item()
             if hasattr(layer, "log_tau"):
                 out[f"addr/tau_b{i}"] = layer.log_tau.exp().item()
             h = layer(h)
@@ -118,6 +125,10 @@ def main():
     p.add_argument("--addressing", choices=["relu2", "softmax"], default="relu2")
     p.add_argument("--tau0", type=float, default=4.0)
     p.add_argument("--beta0", type=float, default=3.8)
+    p.add_argument("--forgetting", choices=["block", "cell"], default="block")
+    p.add_argument("--cell_param", choices=["beta", "wh"], default="beta")
+    p.add_argument("--h_min", type=float, default=4.0)
+    p.add_argument("--h_max", type=float, default=None)
     p.add_argument("--tokens", type=float, default=2.5e8)
     p.add_argument("--batch_tokens", type=int, default=131072)
     p.add_argument("--micro_batch", type=int, default=16)
@@ -152,6 +163,7 @@ def main():
     model = UnifiedLM(ModelArgs(dim=args.dim, n_layers=args.n_layers, hidden_dim=args.hidden_dim, vocab_size=32000,
                                 max_seq_len=args.seq_len, prior=args.prior)).cuda()
     addressing.install(model, args.addressing, args.tau0, args.beta0)
+    forgetting.install(model, args.forgetting, args.cell_param, args.h_min, args.h_max, args.seed)
     n_params = sum(p.numel() for p in model.parameters())
 
     decay, no_decay = [], []
@@ -217,7 +229,7 @@ def main():
                 loss = model.last_loss
             (loss / accum).backward()
             loss_acc += loss.item() / accum
-        lam_g = [l.log_rate.grad.item() for l in model.layers]
+        lam_g = [(l.log_rate.grad if hasattr(l, "log_rate") else l.log_rate_cell.grad).abs().mean().item() for l in model.layers]
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         opt.step()
         opt.zero_grad(set_to_none=True)
