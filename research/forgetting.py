@@ -48,8 +48,12 @@ def _forward(self, x):
     return x + self.dropout(self.cell_memory(self.norm(x)))
 
 
-def install(model, mode="block", param="beta", h_min=4.0, h_max=None, seed=0):
+def install(model, mode="block", param="beta", h_min=4.0, h_max=None, seed=0, block_h0=None):
+    """block_h0: initial horizon of every block's shared rate (model.py uses 4 * max_seq_len)."""
     if mode == "block":
+        if block_h0:
+            for layer in model.layers:
+                layer.log_rate.data.fill_(math.log(1.0 / block_h0))
         return model
     assert mode == "cell" and param in ("wh", "beta")
     h_max = h_max or 4 * model.params.max_seq_len

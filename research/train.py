@@ -127,6 +127,7 @@ def main():
     p.add_argument("--beta0", type=float, default=3.8)
     p.add_argument("--forgetting", choices=["block", "cell"], default="block")
     p.add_argument("--cell_param", choices=["beta", "wh"], default="beta")
+    p.add_argument("--block_h0", type=float, default=None, help="block mode: initial horizon (default 4T)")
     p.add_argument("--h_min", type=float, default=4.0)
     p.add_argument("--h_max", type=float, default=None)
     p.add_argument("--tokens", type=float, default=2.5e8)
@@ -163,7 +164,7 @@ def main():
     model = UnifiedLM(ModelArgs(dim=args.dim, n_layers=args.n_layers, hidden_dim=args.hidden_dim, vocab_size=32000,
                                 max_seq_len=args.seq_len, prior=args.prior)).cuda()
     addressing.install(model, args.addressing, args.tau0, args.beta0)
-    forgetting.install(model, args.forgetting, args.cell_param, args.h_min, args.h_max, args.seed)
+    forgetting.install(model, args.forgetting, args.cell_param, args.h_min, args.h_max, args.seed, args.block_h0)
     n_params = sum(p.numel() for p in model.parameters())
 
     decay, no_decay = [], []
