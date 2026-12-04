@@ -55,7 +55,13 @@ def forward(model, x, A, index=None, p=None, trace=None):
         r = layer.code(u).float()
         true_top = r.topk(A, -1).indices
         null = (1 - r.sum(-1, keepdim=True)).clamp(min=0)
-        if index is not None:
+        if index is not None and index[i][0] == "query":
+            _, Qc, lists = index[i]                                        # query centroids, candidate mask per centroid
+            near = torch.cdist(u.float().flatten(0, 1), Qc).topk(p, largest=False).indices    # (B*T,p)
+            ok = lists[near].any(1).view_as(r)
+            r = r * ok
+            recalls.append(ok.gather(-1, true_top).float().mean().item())
+        elif index is not None:
             Cn, assign, bmax = index[i]
             cs = u.float() @ Cn.t() + bmax                                   # (B,T,nc) centroid scores
             chosen = cs.topk(p, -1).indices                                  # (B,T,p)
@@ -107,6 +113,33 @@ def main():
         bmax = torch.full((nc,), -1e9, device=K.device).scatter_reduce(0, assign, b, reduce="amax")
         index.append((Cn, assign, bmax))
     res = {"M": M, "A": args.A, "clusters": nc}
+    # query-space index: cluster the queries u of held-out windows, keep for each query cluster the L cells most
+    # often in its queries' top-A; a query scans the lists of its p nearest query clusters
+    build = val_windows(cfg["final_eval_windows"], cfg["seq_len"])[0][1::max(1, cfg["final_eval_windows"] // 64)][:64]
+    qidx = []
+    with torch.no_grad():
+        us = [[] for _ in model.layers]
+        tops = [[] for _ in model.layers]
+        for i in range(0, len(build), 2):
+            xb = build[i:i + 2, :-1].contiguous().cuda()
+            hh = model.tok_embeddings(xb)
+            for li, layer in enumerate(model.layers):
+                hn = layer.norm(hh)
+                uu = layer.conv(hn.transpose(1, 2))[..., :xb.size(1)].transpose(1, 2)
+                rr0 = layer.code(uu).float()
+                us[li].append(uu.float().flatten(0, 1))
+                tops[li].append(rr0.topk(args.A, -1).indices.flatten(0, 1))
+                hh = layer(hh)
+    for li in range(len(model.layers)):
+        U, TP = torch.cat(us[li]), torch.cat(tops[li])
+        Qc, qa = kmeans(U[torch.randperm(len(U), device=U.device)[:20000]], 256, iters=15)
+        qa = torch.cdist(U, Qc).argmin(1)
+        cnt = torch.zeros(256, M, device=U.device)
+        cnt.index_put_((qa[:, None].expand_as(TP).flatten(), TP.flatten()), torch.ones(TP.numel(), device=U.device), accumulate=True)
+        L = min(M, max(args.A * 4, M // 16))
+        lists = torch.zeros(256, M, dtype=torch.bool, device=U.device).scatter(1, cnt.topk(L, -1).indices, True)
+        qidx.append(("query", Qc, lists))
+    res["query_list_len"] = L
 
     def run(idx=None, p=None, trace=None):
         tot, rec = 0.0, []
@@ -128,6 +161,11 @@ def main():
         scanned = nc + p * M / nc
         res[f"index_p{p}"] = {"loss": loss, "recall": recall, "keys_scanned": scanned}
         print(f"M={M} index p={p}: loss {loss:.4f}, recall of top-{args.A} {recall:.3f}, keys scanned {scanned:.0f}", flush=True)
+    for p in (1, 2, 4):
+        loss, recall = run(qidx, p)
+        res[f"qindex_p{p}"] = {"loss": loss, "recall": recall, "candidates_max": p * L, "centroids": 256}
+        print(f"M={M} query index p={p}: loss {loss:.4f}, recall of top-{args.A} {recall:.3f}, "
+              f"scans 256 centroids + at most {p * L} keys", flush=True)
     # Q3: hit rates of the top-A reads, per block
     L = len(model.layers)
     hot, reuse = [], []
