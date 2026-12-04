@@ -18,6 +18,7 @@ import types
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 import kernel_cell
 
@@ -45,7 +46,10 @@ def _memory(self, h):
 
 
 def _forward(self, x):
-    return x + self.dropout(self.cell_memory(self.norm(x)))
+    h = self.norm(x)
+    if self.training and getattr(self, "recompute", False):   # keep no (B, T, M) tensor between forward and backward
+        return x + self.dropout(checkpoint(self.cell_memory, h, use_reentrant=False))
+    return x + self.dropout(self.cell_memory(h))
 
 
 def install(model, mode="block", param="beta", h_min=4.0, h_max=None, seed=0, block_h0=None):

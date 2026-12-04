@@ -130,6 +130,7 @@ def main():
     p.add_argument("--block_h0", type=float, default=None, help="block mode: initial horizon (default 4T)")
     p.add_argument("--h_min", type=float, default=4.0)
     p.add_argument("--h_max", type=float, default=None)
+    p.add_argument("--recompute", type=int, default=0, help="1: recompute each block's memory in backward (+ fused CE)")
     p.add_argument("--tokens", type=float, default=2.5e8)
     p.add_argument("--batch_tokens", type=int, default=131072)
     p.add_argument("--micro_batch", type=int, default=16)
@@ -165,6 +166,14 @@ def main():
                                 max_seq_len=args.seq_len, prior=args.prior)).cuda()
     addressing.install(model, args.addressing, args.tau0, args.beta0)
     forgetting.install(model, args.forgetting, args.cell_param, args.h_min, args.h_max, args.seed, args.block_h0)
+    if args.recompute:
+        import flash_v0
+        if args.forgetting == "cell":
+            for layer in model.layers:
+                layer.recompute = True
+            flash_v0.install(model, recompute=False, fused_ce_chunk=8192)
+        else:
+            flash_v0.install(model, recompute=True, fused_ce_chunk=8192)
     n_params = sum(p.numel() for p in model.parameters())
 
     decay, no_decay = [], []
