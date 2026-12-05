@@ -10,6 +10,8 @@ per-token hardware account (research/hw_account.py). Decoding one sequence; ever
   * window hit rate: the cell was read within the last 64 tokens (the measure in eval_access.py);
   * working set: distinct cells read in the last 64 / 256 tokens;
   * support: cells with nonzero address weight before truncation;
+  * live reads: read cells whose fast-memory share is at least eps at that token (only these need their state
+    row once rows below eps are dropped);
   * live state at the end of the window: cells whose fast-memory share n_i / (w_i + n_i) exceeds eps. A cell
     below eps can drop its state (S_i, n_i) with a read error at most eps * |S_i / n_i - mu_i|. The loss with
     every read ignoring the state of cells below eps (--evict) measures that directly;
@@ -60,7 +62,10 @@ def forward(model, x, A, Aw, trace=None, evict=None):
         h = h + layer.mu(q * w) + (((q * live) @ k.transpose(1, 2)) * D) @ layer.val(hn).float()
         if trace is not None:
             top = rr.topk(A, -1)
-            trace.append((top.indices, top.values > 0, n[:, -1] / (w + n[:, -1]), (r > 0).sum(-1).float().mean()))
+            share, read = n / (w + n), rr > 0
+            live_reads = torch.stack([(read & (share >= e)).sum(-1).float().mean() for e in EPS])
+            ids = top.indices.to(torch.int16 if r.size(-1) <= 32767 else torch.int32)    # memory: traces of all windows
+            trace.append((ids, top.values > 0, share[:, -1].clone(), (r > 0).sum(-1).float().mean(), live_reads))
     return model.output(model.norm(h)).float()
 
 
@@ -75,7 +80,7 @@ def access_stats(ids, ok, M):
     win = torch.zeros(B, device=dev)
     ws = {64: torch.zeros(B, device=dev), 256: torch.zeros(B, device=dev)}
     for tt in range(T):
-        cur, valid = ids[:, tt], ok[:, tt]
+        cur, valid = ids[:, tt].long(), ok[:, tt]
         last = recent.gather(1, cur)
         seen = (last >= 0) & valid
         srt = recent.sort(1).values
@@ -104,7 +109,7 @@ def points(model, rows, args):
         res[pt] = {"loss": sum(per_window) / len(per_window), "per_window": per_window}
         msg = "" if pt == "dense" else " (%+.4f [%+.4f, %+.4f] vs dense)" % paired(per_window, res["dense"]["per_window"])
         print(f"M={model.params.hidden_dim} {pt}: loss {res[pt]['loss']:.4f}{msg}", flush=True)
-    Path(args.ckpt).with_suffix(".points.json").write_text(json.dumps(res, indent=1) + "\n")
+    Path(args.ckpt).with_suffix(f".{args.points_tag}.json").write_text(json.dumps(res, indent=1) + "\n")
 
 
 def main():
@@ -118,6 +123,7 @@ def main():
     ap.add_argument("--evict_A", type=int, default=128)
     ap.add_argument("--evict", default="0.01,0.05,0.1")
     ap.add_argument("--points", default=None, help="A/Aw/eps,...: per-window losses only")
+    ap.add_argument("--points_tag", default="points", help="output: <ckpt>.<points_tag>.json")
     args = ap.parse_args()
     ck = torch.load(args.ckpt, map_location="cuda")
     cfg = ck["config"]
@@ -147,11 +153,14 @@ def main():
         ok = torch.stack([torch.cat([trace[j * L + li][1] for j in range(N)]) for li in range(L)])
         share = torch.stack([torch.cat([trace[j * L + li][2] for j in range(N)]) for li in range(L)])  # (L,N,M)
         support = sum(t_[3].item() for t_ in trace) / len(trace)
+        live_reads = (sum(t_[4] for t_ in trace) / len(trace)).tolist()
         del trace
         Ln, Nw, T = ids.shape[:3]
         lru, win, ws, reads = access_stats(ids.flatten(0, 1), ok.flatten(0, 1), M)
         lru, win, reads = lru.view(-1, Ln, Nw).sum(2), win.view(Ln, Nw).sum(1), reads.view(Ln, Nw).sum(1)
         ws = {W: v.view(Ln, Nw).mean(1) for W, v in ws.items()}
+        del ids, ok
+        torch.cuda.empty_cache()
         per_block = []
         for li in range(L):
             per_block.append({"lru": {str(c): (lru[ci, li] / reads[li]).item() for ci, c in enumerate(CAPS)},
@@ -162,6 +171,7 @@ def main():
         avg = lambda f: sum(f(b) for b in per_block) / L   # noqa: E731
         res[f"A{A}"] = {
             "loss": tot / len(rows), "support": support, "A_eff": avg(lambda b: b["A_eff"]),
+            "live_reads": {str(e): v for e, v in zip(EPS, live_reads)},
             "win64": avg(lambda b: b["win64"]),
             "lru": {c: avg(lambda b, c=c: b["lru"][c]) for c in per_block[0]["lru"]},
             "working_set": {w: avg(lambda b, w=w: b["working_set"][w]) for w in per_block[0]["working_set"]},
