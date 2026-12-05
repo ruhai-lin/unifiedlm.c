@@ -122,6 +122,8 @@ def main():
     p.add_argument("--hidden_dim", type=int, default=1024, help="cells per block (M)")
     p.add_argument("--seq_len", type=int, default=1024)
     p.add_argument("--prior", type=float, default=4.0)
+    p.add_argument("--arch", choices=["unified", "static", "llama", "llama-relu2", "gdn"], default="unified",
+                   help="baselines are parameter-matched to UnifiedLM with --hidden_dim cells per block")
     p.add_argument("--addressing", choices=["relu2", "softmax"], default="relu2")
     p.add_argument("--tau0", type=float, default=4.0)
     p.add_argument("--beta0", type=float, default=3.8)
@@ -162,10 +164,20 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    model = UnifiedLM(ModelArgs(dim=args.dim, n_layers=args.n_layers, hidden_dim=args.hidden_dim, vocab_size=32000,
-                                max_seq_len=args.seq_len, prior=args.prior)).cuda()
-    addressing.install(model, args.addressing, args.tau0, args.beta0)
-    forgetting.install(model, args.forgetting, args.cell_param, args.h_min, args.h_max, args.seed, args.block_h0)
+    unified = args.arch in ("unified", "static")
+    if unified:
+        model = UnifiedLM(ModelArgs(dim=args.dim, n_layers=args.n_layers, hidden_dim=args.hidden_dim, vocab_size=32000,
+                                    max_seq_len=args.seq_len, prior=args.prior)).cuda()
+        addressing.install(model, args.addressing, args.tau0, args.beta0)
+        forgetting.install(model, args.forgetting, args.cell_param, args.h_min, args.h_max, args.seed, args.block_h0)
+        if args.arch == "static":
+            import ablations
+            ablations.install_static(model)
+    else:
+        import baselines
+        model, args.ffn_hidden, args.matched_params = baselines.build(args.arch, args.hidden_dim, args.dim, args.n_layers,
+                                                                      32000, args.seq_len)
+        model = model.cuda()
     if args.recompute:
         import flash_v0
         if args.forgetting == "cell":
@@ -225,7 +237,7 @@ def main():
     fwd = torch.compile(model) if args.compile else model
     batches = Task.iter_batches(batch_size=args.micro_batch, device="cuda", num_workers=2,
                                 split="train", max_seq_len=args.seq_len, vocab_size=32000, vocab_source="llama2")
-    emit(f"{args.addressing} M={args.hidden_dim}: {n_params:,} params, {steps} steps x {args.batch_tokens} tokens, "
+    emit(f"{args.arch}/{args.addressing} M={args.hidden_dim}: {n_params:,} params, {steps} steps x {args.batch_tokens} tokens, "
          f"lr {args.lr}, decay from step {decay_start}, accum {accum}")
     t0 = time.time()
     for step in range(steps):
@@ -239,7 +251,10 @@ def main():
                 loss = model.last_loss
             (loss / accum).backward()
             loss_acc += loss.item() / accum
-        lam_g = [(l.log_rate.grad if hasattr(l, "log_rate") else l.log_rate_cell.grad).abs().mean().item() for l in model.layers]
+        lam_g = [0.0]
+        if args.arch == "unified":
+            grads = [(l.log_rate if hasattr(l, "log_rate") else l.log_rate_cell).grad for l in model.layers]
+            lam_g = [g.abs().mean().item() if g is not None else 0.0 for g in grads]
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         opt.step()
         opt.zero_grad(set_to_none=True)
@@ -256,9 +271,13 @@ def main():
                 break
         if done % args.eval_interval == 0 or done == steps:
             val = evaluate(model, eval_rows, args.micro_batch)
-            row = {"step": done, "tokens": done * args.batch_tokens, "val_loss": val, **diagnostics(model, diag_rows)}
-            emit(f"step {done}: val {val:.4f}, horizon {row['lam/horizon_mean']:.0f}, a90 {row['addr/a90_mean']:.0f}, "
-                 f"a99 {row['addr/a99_mean']:.0f}, dead {row['addr/dead_mean']:.3f}, share {row['fast/share_mean']:.3f}", row)
+            row = {"step": done, "tokens": done * args.batch_tokens, "val_loss": val}
+            if args.arch == "unified":
+                row.update(diagnostics(model, diag_rows))
+                emit(f"step {done}: val {val:.4f}, horizon {row['lam/horizon_mean']:.0f}, a90 {row['addr/a90_mean']:.0f}, "
+                     f"a99 {row['addr/a99_mean']:.0f}, dead {row['addr/dead_mean']:.3f}, share {row['fast/share_mean']:.3f}", row)
+            else:
+                emit(f"step {done}: val {val:.4f}", row)
         if done in saves:
             torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(), "step": done, "config": config},
                        out / f"ckpt_{done:06d}.pt")
