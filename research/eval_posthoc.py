@@ -71,6 +71,8 @@ def main():
     p.add_argument("--windows", type=int, default=64)
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--A", default="16,32,64,128,256")
+    p.add_argument("--only", default=None, help="comma-separated setting names to run (default: all)")
+    p.add_argument("--tag", default="posthoc", help="output: <ckpt>.<tag>.json, with per-window losses")
     args = p.parse_args()
     ck = torch.load(args.ckpt, map_location="cuda")
     cfg = ck["config"]
@@ -87,21 +89,26 @@ def main():
     for A in As:
         settings += [(f"both@{A}", A, A, True, False), (f"read@{A}", A, None, True, False),
                      (f"write@{A}", None, A, True, False), (f"both@{A}-norenorm", A, A, False, False)]
+    if args.only:
+        keep = set(args.only.split(","))
+        settings = [s_ for s_ in settings if s_[0] in keep]
     res = {}
     for name, ra, wa, rn, dr in settings:
         tot, tot_after, n_b = 0.0, 0.0, 0
+        per_window = []
         for i in range(0, len(rows), args.batch):
             a = rows[i:i + args.batch].cuda()
             x, y = a[:, :-1].contiguous(), a[:, 1:].contiguous()
             logits = forward(model, x, ra, wa, rn, dr)
             tot += nll(logits, y) * len(a)
+            per_window += F.cross_entropy(logits.flatten(0, 1), y.flatten(), reduction="none").view_as(y).mean(1).tolist()
             after = ((x == 1).long().cumsum(-1) > 0).float()   # tokens at or after the first BOS in the window
             if after.sum() > 0:
                 tot_after += nll(logits, y, after) * len(a)
                 n_b += len(a)
-        res[name] = {"loss": tot / len(rows), "loss_after_bos": tot_after / max(n_b, 1)}
+        res[name] = {"loss": tot / len(rows), "loss_after_bos": tot_after / max(n_b, 1), "per_window": per_window}
         print(f"{name:22s} loss {res[name]['loss']:.4f}  after-BOS {res[name]['loss_after_bos']:.4f}", flush=True)
-    out = Path(args.ckpt).with_suffix(".posthoc.json")
+    out = Path(args.ckpt).with_suffix(f".{args.tag}.json")
     out.write_text(json.dumps(res, indent=1) + "\n")
 
 
