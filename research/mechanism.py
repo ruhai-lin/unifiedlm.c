@@ -343,6 +343,84 @@ def joint_counterfactual(um, rows, nwin, per_window=6, ridges=(0.1, 1.0), strict
     return {f"{bi}|{name}": np.mean(v, 0).tolist() for (bi, name), v in sorted(acc.items())}
 
 
+@torch.no_grad()
+def meanhead_analysis(lm, rows, nwin=32):
+    """Llama loss when every layer's heads share one position weighting (the mean of its heads' attention
+    probabilities; values and output projections unchanged): how much the trained Transformer relies on head diversity"""
+    from llama_model import apply_rotary_emb
+
+    def loss(x, y, layers):
+        T = x.size(1)
+        p = lm.params
+        H, hd = p.n_heads, p.dim // p.n_heads
+        h = lm.tok_embeddings(x)
+        fc, fs = lm.freqs_cos[:T], lm.freqs_sin[:T]
+        mask = torch.full((T, T), float("-inf"), device=x.device).triu(1)
+        for li, layer in enumerate(lm.layers):
+            at = layer.attention
+            hh = layer.attention_norm(h)
+            q, k = at.wq(hh).view(x.size(0), T, H, hd), at.wk(hh).view(x.size(0), T, H, hd)
+            v = at.wv(hh).view(x.size(0), T, H, hd)
+            q, k = apply_rotary_emb(q, k, fc, fs)
+            pr = ((q.transpose(1, 2) @ k.transpose(1, 2).transpose(-1, -2)) / math.sqrt(hd) + mask).softmax(-1)
+            if li in layers:
+                pr = pr.mean(1, keepdim=True).expand_as(pr)
+            h = h + at.wo((pr @ v.transpose(1, 2)).transpose(1, 2).reshape(x.size(0), T, -1))
+            h = h + layer.feed_forward(layer.ffn_norm(h))
+        return F.cross_entropy(lm.output(lm.norm(h)).float().flatten(0, 1), y.flatten()).item()
+    L = len(lm.layers)
+    out = {}
+    for name, layers in (("normal", set()), ("mean-head all layers", set(range(L))),
+                         ("mean-head first half", set(range(L // 2))), ("mean-head second half", set(range(L // 2, L)))):
+        ls = [loss(rows[i:i + 4, :-1].cuda().contiguous(), rows[i:i + 4, 1:].cuda().contiguous(), layers)
+              for i in range(0, nwin, 4)]
+        out[name] = float(np.mean(ls))
+        print(f"  Llama {name:22s} loss {out[name]:.4f}  ({out[name] - out['normal']:+.4f})", flush=True)
+    return out
+
+
+@torch.no_grad()
+def story_example(um, lm, ntok=36):
+    """Implicit attention of the UnifiedLM block and the Llama head with the most weight on induction targets (s with
+    x[s-1] == x[t]) for the first ntok tokens of the first validation story whose name recurs three times; rows
+    normalised to sum 1"""
+    from sentencepiece import SentencePieceProcessor
+    sp = SentencePieceProcessor(model_file=str(ROOT / "tokenizer.model"))
+    m = np.memmap(ROOT / "data/TinyStories_all_data/data00.bin", dtype=np.uint16, mode="r")
+    bos = np.where(np.asarray(m[:2_000_000]) == 1)[0]
+    best = None
+    for a, b in zip(bos[:-1], bos[1:]):
+        if b - a < 60:
+            continue
+        toks = m[a:a + ntok + 1].astype(np.int64)
+        words = [sp.id_to_piece(int(t)) for t in toks[1:]]
+        caps = [w for w in words if w.startswith("▁") and len(w) > 2 and w[1].isupper()
+                and w not in ("▁The", "▁One", "▁Once", "▁She", "▁He", "▁They", "▁It")]
+        if any(caps.count(w) >= 3 for w in set(caps)):
+            best = toks
+            break
+    x = torch.tensor(best[None, :-1]).cuda()
+    _, blocks = ulm_blocks(um, x, collect=True)
+    P = llama_attention(lm, x)
+    T, xs = x.size(1), x[0].tolist()
+    ind = torch.zeros(T, T)
+    for t in range(T):
+        for s in range(1, t + 1):
+            if xs[s - 1] == xs[t] and s != t:
+                ind[t, s] = 1
+    scores = [(P[li, hi].cpu() * ind).sum().item() for li in range(P.size(0)) for hi in range(P.size(1))]
+    lh = int(np.argmax(scores))
+    li, hi = lh // P.size(1), lh % P.size(1)
+    norm = [(b["a"] / b["a"].sum(1, keepdim=True).clamp_min(1e-30)).cpu() for b in blocks]
+    ub = int(np.argmax([(A * ind).sum().item() for A in norm]))
+    print("story:", sp.decode(best[1:].tolist()))
+    print(f"Llama head with the most induction weight: layer {li} head {hi}; UnifiedLM block {ub}")
+    return {"labels": [sp.id_to_piece(int(t)).replace("▁", " ").strip() or "_" for t in best[:-1]],
+            "unified_block": ub, "llama_layer": li, "llama_head": hi,
+            "unified": [[round(float(norm[ub][t, s]), 4) for s in range(T)] for t in range(T)],
+            "llama": [[round(float(P[li, hi, t, s]), 4) for s in range(T)] for t in range(T)]}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("unified")
@@ -400,6 +478,10 @@ def main():
             else:
                 print(f"  block {key.split('|')[0]:>2s} {key.split('|')[1]:18s} copy-source top-1 {hit:.3f}  "
                       f"cosine margin {margin:+.3f}  (chance {chance:.3f})")
+    if "meanhead" in what:
+        res["meanhead"] = meanhead_analysis(lm, rows)
+    if "story" in what:
+        res["story"] = story_example(um, lm)
     Path(args.out).write_text(json.dumps(res, indent=1, default=float) + "\n")
 
 
