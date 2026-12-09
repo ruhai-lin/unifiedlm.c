@@ -69,3 +69,5 @@ stories42M 的训练预算（从 checkpoint 的 config 读出）：每步 131,07
 **GPU 递推解码**（`research/infer_gpu.py`）。v1 用 `nonzero` 和花式索引，每步每 block 两次主机同步，batch 1 只有十几 tok/s。v2（`FastDecoder`）没有主机同步：每 block 一个压缩 kernel 在核内求出精确的支撑列表（不截断到 top-A），一个标量 kernel 算衰减、n、τ 和读出系数，一个行 kernel 按 (序列, d 切片) 更新和读取状态行；整步用 CUDA graph 回放。与 `forward_recurrent` 的 logits 最大差 2e-5（FP32）。并行预填充用训练 kernel 处理提示，再用一个 GEMM 求出每个 cell 的 S、n 留给解码；预填充（bf16）加解码与精确递推的相对误差 2.3e-4。对照的 Llama 解码同样做成 CUDA graph（静态 K/V cache 加长度掩码），与 eager 版逐位一致。吞吐扫描见下一条。
 
 **学习率探针（300M token，WSD，2048 个验证窗口）。** 8e-3：1.1344；2e-3：1.1559。短预算下更大的学习率更好；正式训练用的 4e-3 在两者之间，稳定期里 8e-3 在 1500 步以后反而略差，所以长预算暂不改。
+
+**训练时的零能不能被张量核利用：不能（参考形状）。** 在 100M token 的 checkpoint 上（16 个验证窗口留作测试，另外 48 个用来拟合 cell 的顺序），按自然顺序、按激活频率排序、按共同激活做谱聚类再排序三种方式重排 cell，16 token × 64 cell 的块全零的比例分别是 0、约 1%、0 到 3.6%（多数 block 为 0），连 16×16 的块也只有 0 到 12%。ReLU² 的精确零在 token × cell 平面上是非结构化的，块稀疏的训练 kernel 没有可跳的工作，训练继续用稠密 GEMM。
