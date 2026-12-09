@@ -225,6 +225,22 @@ class FastDecoder:
         self.t += 1
         return rmsnorm(x, self.fnorm) @ self.E.t()
 
+    def capture(self):
+        """warm up (compiles the kernels), capture one graph per parity of `cur`, then reset the state"""
+        if not self.graph or self.g is not None:
+            return
+        for _ in range(2):
+            self._step()
+            self.cur = 1 - self.cur
+        self.g = []
+        for _ in range(2):
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out = self._step()
+            self.g.append((g, out))
+            self.cur = 1 - self.cur
+        self.reset()
+
     @torch.no_grad()
     def step(self, tokens):
         self.tokens.copy_(tokens)
@@ -232,22 +248,50 @@ class FastDecoder:
             out = self._step()
             self.cur = 1 - self.cur
             return out
-        if self.g is None:   # warm up (compiles the kernels), then capture one graph per parity of `cur`
-            for _ in range(2):
-                self._step()
-                self.cur = 1 - self.cur
-            self.g = []
-            for _ in range(2):
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
-                    out = self._step()
-                self.g.append((g, out))
-                self.cur = 1 - self.cur
-            self.reset()
+        self.capture()
         g, out = self.g[self.cur]
         g.replay()
         self.cur = 1 - self.cur
         return out
+
+    @torch.no_grad()
+    def prefill(self, tokens):
+        """Process a prompt (B, T0) in parallel with the training kernels and leave the decoding state behind:
+        S = sum_s lam^(T0-1-s) k_s v_s^T and n = sum_s lam^(T0-1-s) k_s for every cell (tau = T0 - 1), the conv
+        buffer and the support of r_{T0-1}. Returns the logits of the last position."""
+        import kernel
+        with torch.no_grad():
+            self.capture()
+        m = self.ref.m
+        B, T0 = tokens.shape
+        x = m.tok_embeddings(tokens).to(self.dtype)
+        t = torch.arange(T0, device=x.device, dtype=torch.float32)
+        for li, (layer, bk) in enumerate(zip(m.layers, self.blk)):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                h = layer.norm(x.float())
+                u = layer.conv(h.transpose(1, 2))[..., :T0].transpose(1, 2)
+                sc = layer.key(u)
+                v = layer.val(h)
+                w = layer._w()
+                qw, fast = kernel.fused_address_memory(sc, v, -layer.log_rate.exp(), w, layer.log_eps.clamp(-10, 10).exp())
+                y = layer.mu(qw) + fast
+            a = torch.relu(sc.float()).square()
+            r = a / (bk["eps"] + a.sum(-1, keepdim=True))
+            k = F.pad(r, (0, 0, 1, 0))[:, :-1]
+            wt = bk["lam"] ** (T0 - 1 - t)                                     # (T0,)
+            kw = k * wt[None, :, None]
+            self.n[li] = kw.sum(1)
+            self.S[li] = (kw.transpose(1, 2) @ v.float()).to(self.S.dtype)    # (B, M, d)
+            self.tau[li] = torch.where(self.n[li] > 0, T0 - 1, -1).to(torch.int32)
+            kwid = self.buf.size(-1)
+            self.buf[li] = h[:, T0 - kwid:].transpose(1, 2).to(self.buf.dtype)
+            pv = self.cur        # after prefill the next step's previous support is r_{T0-1}: store it in slot `cur`,
+            _compact_kernel[(B,)](r[:, -1].contiguous(), self.idx[li, pv], self.val[li, pv], self.cnt[li, pv],
+                                  self.M, BM=self.BM, num_warps=8)
+            x = x + y.to(self.dtype)
+        self.cur = 1 - self.cur   # ... and make it the "previous" slot for the first decoding step
+        self.t.fill_(T0)
+        return rmsnorm(x[:, -1], self.fnorm) @ self.E.t()
 
     def reset(self):
         self.S.zero_()
@@ -381,6 +425,13 @@ def main():
             out = torch.stack([dec.step(x[:, t]).clone() for t in range(x.size(1))], 1)
             print(f"{name} decode vs forward_recurrent: max |dlogit| {(out - ref).abs().max().item():.2e}, "
                   f"relative {((out - ref).norm() / ref.norm()).item():.2e}")
+        dec = FastDecoder(model, x.size(0), torch.float32, torch.float32, graph=True)
+        T0 = x.size(1) // 2
+        first = dec.prefill(x[:, :T0])
+        out = torch.stack([first] + [dec.step(x[:, t]).clone() for t in range(T0, x.size(1) - 1)], 1)
+        tgt = ref[:, T0 - 1:-1]
+        print(f"prefill {T0} (bf16 training kernels) + graph decode vs forward_recurrent: max |dlogit| "
+              f"{(out - tgt).abs().max().item():.2e}, relative {((out - tgt).norm() / tgt.norm()).item():.2e}")
     if args.bench:
         torch.backends.cuda.matmul.allow_tf32 = True
         lm = None
