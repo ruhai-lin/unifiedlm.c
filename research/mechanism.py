@@ -1,0 +1,407 @@
+"""
+How UnifiedLM uses context, measured on trained checkpoints without retraining, against a llama2.c Transformer.
+
+  attention   The fast read is y_dyn(t) = sum_{s<=t} a(t,s) v_s with the implicit attention
+                  a(t,s) = lam^(t-s) sum_i r_{t,i} r_{s-1,i} / (w_i + n_i(t))
+              (the P of the quadratic training form). For each query whose target token already occurred in the same
+              story, the share of the dynamic weight sum_s a(t,s) that falls on those earlier occurrences, against the
+              best softmax head of each Llama layer. The same share computed from the factors alone tells which one
+              limits it: the address overlap o(t,s) = sum_i r_{t,i} r_{s-1,i}, the forgetting lam^(t-s), and the
+              evidence normalisation 1/(w_i + n_i(t)).
+  gain        Loss on the same target tokens (the last 64 positions of each window) when only the last C tokens are
+              visible; the context gain G(C) = L(C=1) - L(C), both models on identical inputs.
+  interv      Inference-time interventions on UnifiedLM: reset the fast memory at every BOS, scale every block's
+              forgetting horizon, or sharpen the memory's address alone (top-A of r, renormalised; the static read keeps
+              the full address); loss, fast-memory share, and the effective number of events mixed in a read cell,
+              N_eff = (sum_s b_s)^2 / sum_s b_s^2 with b_s = lam^(t-s) r_{s-1,i}.
+  redund      How different the dynamic contents m_i = S_i / n_i of the cells read together are, and how similar their
+              evidence profiles b_{.,i} over past positions are.
+
+  python research/mechanism.py <unified ckpt> <llama ckpt> --what attention,gain,interv,redund [--windows 32]
+"""
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "research"), str(ROOT)]
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+
+from eval_full import load  # noqa: E402
+from train import val_windows  # noqa: E402
+
+DIST = ((0, 8), (8, 32), (32, 128), (128, 1025))
+
+
+# ---------------------------------------------------------------- UnifiedLM reference forward (FP32), per block
+
+def ulm_blocks(model, x, hscale=1.0, reset_bos=False, mem_topA=None, collect=False):
+    """Forward of one window x (1, T). Yields per block a dict of r, k, n, q, D (and the static/dynamic parts) when
+    collect, and returns the logits. hscale multiplies every forgetting horizon; reset_bos removes evidence written
+    before the latest BOS; mem_topA keeps the A largest address weights (renormalised) for the memory's reads and
+    writes while the static read keeps the full address."""
+    T = x.size(1)
+    h = model.tok_embeddings(x)
+    t = torch.arange(T, device=x.device)
+    causal = (t[:, None] >= t[None, :]).float()
+    same = None
+    if reset_bos:
+        doc = (x[0] == 1).long().cumsum(0)
+        same = (doc[:, None] == doc[None, :]).float()
+    out = []
+    for layer in model.layers:
+        hn = layer.norm(h)
+        u = layer.conv(hn.transpose(1, 2))[..., :T].transpose(1, 2)
+        r = layer.code(u)[0].float()                                  # (T, M)
+        rm = r
+        if mem_topA:
+            top = r.topk(mem_topA, -1)
+            kept = torch.zeros_like(r).scatter(-1, top.indices, top.values)
+            rm = kept * (r.sum(-1, keepdim=True) / kept.sum(-1, keepdim=True).clamp_min(1e-12))
+        k = F.pad(rm, (0, 0, 1, 0))[:-1]
+        rate = layer.log_rate.exp() / hscale
+        D = causal * torch.exp(-rate * (t[:, None] - t[None, :]).clamp(min=0))
+        if same is not None:
+            D = D * same
+        w = layer._w()
+        n = D @ k
+        qm = rm / (w + n)                                            # memory read coefficients
+        v = layer.val(hn)[0].float()
+        a = (qm @ k.t()) * D                                         # implicit attention (T, T)
+        y_static = layer.mu((r / (w + n) * w)[None])[0]              # static read: always the full address
+        y_dyn = a @ v
+        if collect:
+            out.append({"r": r, "k": k, "n": n, "q": qm, "D": D, "a": a, "w": w, "v": v, "rate": rate})
+        h = h + (y_static + y_dyn)[None]
+    return model.output(model.norm(h)).float(), out
+
+
+# ---------------------------------------------------------------- Llama attention probabilities
+
+def llama_attention(model, x):
+    """softmax attention probabilities (L, H, T, T) of a llama2.c Transformer on x (1, T)"""
+    from llama_model import apply_rotary_emb
+    T = x.size(1)
+    p = model.params
+    H, hd = p.n_heads, p.dim // p.n_heads
+    h = model.tok_embeddings(x)
+    fc, fs = model.freqs_cos[:T], model.freqs_sin[:T]
+    mask = torch.full((T, T), float("-inf"), device=x.device).triu(1)
+    probs = []
+    for layer in model.layers:
+        at = layer.attention
+        hh = layer.attention_norm(h)
+        q, k = at.wq(hh).view(1, T, H, hd), at.wk(hh).view(1, T, H, hd)
+        v = at.wv(hh).view(1, T, H, hd)
+        q, k = apply_rotary_emb(q, k, fc, fs)
+        s = (q.transpose(1, 2) @ k.transpose(1, 2).transpose(-1, -2)) / math.sqrt(hd) + mask
+        pr = s.float().softmax(-1)                                    # (1, H, T, T)
+        probs.append(pr[0])
+        o = (pr.to(v.dtype) @ v.transpose(1, 2)).transpose(1, 2).reshape(1, T, -1)
+        h = h + at.wo(o)
+        h = h + layer.feed_forward(layer.ffn_norm(h))
+    return torch.stack(probs)
+
+
+def repeat_queries(xw, strict=False):
+    """xw: window of T+1 tokens. For each query t (predicting y_t = xw[t+1]): earlier input positions s <= t in the same
+    story with xw[s] == y_t (copy sources), and the distance to the nearest one; story = since the latest BOS (or the
+    window start)."""
+    x, y = xw[:-1].tolist(), xw[1:].tolist()
+    T = len(x)
+    out = []
+    start, seen = 0, {}
+    for t in range(T):
+        if x[t] == 1:
+            start, seen = t, {}
+        seen.setdefault(x[t], []).append(t)
+        src = [s for s in seen.get(y[t], []) if s >= start]
+        if src:
+            if strict:   # induction: the token before the source equals the current token
+                src = [s for s in src if s - 1 >= start and x[s - 1] == x[t] and s != t]
+                if not src:
+                    continue
+            out.append((t, src, t - src[-1]))
+    return out
+
+
+@torch.no_grad()
+def attention_analysis(um, lm, rows, nwin, strict=False):
+    res = {"unified": {}, "llama": {}}
+    acc = {}
+
+    def add(key, dist, val):
+        b = next(i for i, (lo, hi) in enumerate(DIST) if lo <= dist < hi)
+        acc.setdefault(key, [[] for _ in DIST])[b].append(val)
+    for wi in range(nwin):
+        xw = rows[wi].cuda()
+        x = xw[:-1][None]
+        qs = repeat_queries(xw.cpu(), strict)
+        if not qs:
+            continue
+        _, blocks = ulm_blocks(um, x, collect=True)
+        P = llama_attention(lm, x)                                     # (L, H, T, T)
+        T = x.size(1)
+        tt = torch.tensor([q[0] for q in qs], device="cuda")
+        tgt = torch.zeros(len(qs), T, device="cuda")
+        for j, (_, src, _) in enumerate(qs):
+            tgt[j, src] = 1.0
+        dist = [q[2] for q in qs]
+        chance = (tgt.sum(1) / (tt + 1).float()).tolist()
+        for j, d in enumerate(dist):
+            add("chance", d, chance[j])
+        causal = (torch.arange(T, device="cuda")[None, :] <= tt[:, None]).float()
+        for bi, b in enumerate(blocks):
+            a = b["a"][tt]                                                 # (Q, T)
+            o = (b["r"][tt] @ b["k"].t()) * causal                         # raw address overlap
+            qn = (b["q"][tt] @ b["k"].t()) * causal                        # overlap with evidence normalisation
+            D = b["D"][tt]
+            variants = {"full": a, "no_forgetting": qn, "overlap_only": o, "overlap_forgetting": o * D}
+            for name, m in variants.items():
+                frac = ((m * tgt).sum(1) / m.sum(1).clamp_min(1e-30)).tolist()
+                for j, d in enumerate(dist):
+                    add(f"ulm_b{bi}_{name}", d, frac[j])
+            share = a.sum(1).tolist()                                      # total dynamic weight
+            snr = ((o * tgt).sum(1) / tgt.sum(1)) / ((o * (1 - tgt) * causal).sum(1) / ((1 - tgt) * causal).sum(1).clamp_min(1))
+            for j, d in enumerate(dist):
+                add(f"ulm_b{bi}_dynweight", d, share[j])
+                add(f"ulm_b{bi}_overlap_snr", d, snr[j].item())
+        for li in range(P.size(0)):
+            fr = (P[li][:, tt] * tgt[None]).sum(-1)                        # (H, Q)
+            best = fr.max(0).values.tolist()
+            for j, d in enumerate(dist):
+                add(f"llama_l{li}_besthead", d, best[j])
+        del blocks, P
+        torch.cuda.empty_cache()
+    summary = {k: [float(np.mean(v)) if v else float("nan") for v in vals] for k, vals in acc.items()}
+    counts = [len(v) for v in acc["chance"]]
+    return summary, counts
+
+
+@torch.no_grad()
+def gain_analysis(um, lm, rows, nwin, ctxs=(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 960)):
+    """loss on the last 64 targets of each window with the last C tokens of context (the first target sees C)"""
+    res = {}
+    for name, model in (("unified", um), ("llama", lm)):
+        losses = []
+        for C in ctxs:
+            tot, cnt = 0.0, 0
+            for i in range(0, nwin, 8):
+                a = rows[i:i + 8].cuda()
+                T1 = a.size(1)                                 # T + 1
+                x = a[:, T1 - 1 - 64 - C + 1:T1 - 1].contiguous()
+                y = a[:, T1 - 1 - 64 - C + 2:T1].contiguous()
+                logits = model(x, y).float()
+                l = F.cross_entropy(logits[:, -64:].flatten(0, 1), y[:, -64:].flatten(), reduction="sum")
+                tot += l.item()
+                cnt += y[:, -64:].numel()
+            losses.append(tot / cnt)
+        res[name] = losses
+    return list(ctxs), res
+
+
+@torch.no_grad()
+def gain_exact(um, lm, rows, nwin, ctxs=(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 960), per_window=8, batch=64):
+    """every target sees exactly C tokens: targets at positions 1023, 1015, ... of each window, input = the C tokens
+    ending at the target's input position, loss of the last prediction only"""
+    pos = [1023 - 8 * j for j in range(per_window)]
+    res = {}
+    for name, model in (("unified", um), ("llama", lm)):
+        losses = []
+        for C in ctxs:
+            xs = torch.stack([rows[w, p - C + 1:p + 1] for w in range(nwin) for p in pos])
+            ys = torch.stack([rows[w, p + 1] for w in range(nwin) for p in pos])
+            tot = 0.0
+            for i in range(0, len(xs), batch):
+                logits = model(xs[i:i + batch].cuda().contiguous()).float()[:, -1]
+                tot += F.cross_entropy(logits, ys[i:i + batch].cuda(), reduction="sum").item()
+            losses.append(tot / len(xs))
+        res[name] = losses
+    return list(ctxs), res
+
+
+@torch.no_grad()
+def intervention_analysis(um, rows, nwin):
+    """loss, fast share and N_eff (read-weighted) for inference-time interventions on UnifiedLM"""
+    variants = [("baseline", {}), ("reset at BOS", {"reset_bos": True}),
+                ("horizon x0.5", {"hscale": 0.5}), ("horizon x2", {"hscale": 2.0}), ("horizon x4", {"hscale": 4.0}),
+                ("memory address top-64", {"mem_topA": 64}), ("memory address top-16", {"mem_topA": 16})]
+    out = {}
+    for name, kw in variants:
+        tot, cnt, share, neff, wsum = 0.0, 0, [], [], []
+        for wi in range(nwin):
+            xw = rows[wi].cuda()
+            x, y = xw[:-1][None], xw[1:][None]
+            logits, blocks = ulm_blocks(um, x, collect=True, **kw)
+            tot += F.cross_entropy(logits[0], y[0], reduction="sum").item()
+            cnt += y.numel()
+            sh, ne = [], []
+            for b in blocks:
+                dyn = b["q"] * b["n"]                                        # dynamic read weight per (t, i)
+                sh.append((dyn.sum(1) / b["r"].sum(1).clamp_min(1e-12)).mean().item())
+                D2 = b["D"] ** 2
+                ssq = D2 @ (b["k"] ** 2)
+                ne_ti = b["n"] ** 2 / ssq.clamp_min(1e-30)
+                ne.append(((dyn * ne_ti).sum() / dyn.sum().clamp_min(1e-30)).item())
+            share.append(sh)
+            neff.append(ne)
+            del blocks
+        out[name] = {"loss": tot / cnt, "fast_share": np.mean(share, 0).tolist(), "n_eff": np.mean(neff, 0).tolist()}
+        print(f"  {name:24s} loss {out[name]['loss']:.4f}   fast share by block "
+              + " ".join(f"{v:.3f}" for v in out[name]["fast_share"])
+              + "   N_eff by block " + " ".join(f"{v:.1f}" for v in out[name]["n_eff"]), flush=True)
+    return out
+
+
+@torch.no_grad()
+def redundancy_analysis(um, rows, nwin, times=(255, 511, 767, 1023)):
+    """for the cells read at a query time t: diversity of their dynamic contents m_i = S_i / n_i (0 = identical copies)
+    and the read-weighted mean cosine similarity of their evidence profiles b_{s,i} = lam^(t-s) r_{s-1,i}"""
+    acc = {}
+    for wi in range(nwin):
+        xw = rows[wi].cuda()
+        _, blocks = ulm_blocks(um, xw[:-1][None], collect=True)
+        for bi, b in enumerate(blocks):
+            for t in times:
+                prof = b["D"][t][:, None] * b["k"]                          # (T, M) evidence profile per cell
+                n = prof.sum(0)
+                rho = b["q"][t] * n                                          # dynamic read weight per cell
+                act = (rho > 1e-6 * rho.max())
+                if act.sum() < 2:
+                    continue
+                S = prof[:, act].t() @ b["v"]                                # (A, d)
+                m = S / n[act][:, None]
+                wgt = rho[act] / rho[act].sum()
+                mbar = (wgt[:, None] * m).sum(0)
+                div = ((wgt * ((m - mbar) ** 2).sum(1)).sum() / (wgt * (m ** 2).sum(1)).sum()).item()
+                pn = F.normalize(prof[:, act].t(), dim=1)
+                cos = pn @ pn.t()
+                pcos = (wgt[:, None] * wgt[None, :] * cos).sum().item()
+                ev = torch.linalg.eigvalsh((wgt[:, None] * m).t() @ m)        # weighted second moment of contents
+                ev = ev.clamp_min(0)
+                erank = (ev.sum() ** 2 / (ev ** 2).sum()).item()
+                acc.setdefault(bi, []).append((div, pcos, erank, int(act.sum().item())))
+        del blocks
+    return {bi: np.mean(v, 0).tolist() for bi, v in sorted(acc.items())}
+
+
+@torch.no_grad()
+def joint_counterfactual(um, rows, nwin, per_window=6, ridges=(0.1, 1.0), strict=False):
+    """Same trained addresses, two memories: the model's local posterior means (y = sum_s a(t,s) v_s) and the joint
+    least-squares memory U* = argmin sum_s lam^(t-s) |k_s^T U - v_s|^2 + ridge |U|^2 read as r_t^T U* (the delta
+    rule's fixed point). For queries whose target token occurred earlier in the story: is the value of an earlier
+    occurrence the past value closest (cosine) to the read? Also the effective rank of the static contents mu_i of
+    the cells read together, to compare with the dynamic contents."""
+    acc = {}
+    for wi in range(nwin):
+        xw = rows[wi].cuda()
+        qs = [q for q in repeat_queries(xw.cpu(), strict) if q[0] >= 64]
+        if not qs:
+            continue
+        pick = [qs[j] for j in np.linspace(0, len(qs) - 1, min(per_window, len(qs))).astype(int)]
+        _, blocks = ulm_blocks(um, xw[:-1][None], collect=True)
+        for bi, (b, layer) in enumerate(zip(blocks, um.layers)):
+            for (t, src, dist) in pick:
+                k, v = b["k"][:t + 1].double(), b["v"][:t + 1].double()
+                c = b["D"][t, :t + 1].double()
+                reads = {"local mean": (b["a"][t, :t + 1].double() @ v)}
+                G = k.t() @ (c[:, None] * k)
+                rhs = k.t() @ (c[:, None] * v)
+                rho = (b["q"][t] * b["n"][t]).double()
+                act = rho > 1e-6 * rho.max()
+                wgt = rho[act] / rho[act].sum()
+
+                def erank(m):
+                    ev = torch.linalg.eigvalsh((wgt[:, None] * m).t() @ m).clamp_min(0)
+                    return (ev.sum() ** 2 / (ev ** 2).sum()).item()
+                S = k.t()[act] @ (c[:, None] * v)
+                acc.setdefault((bi, "erank local"), []).append((erank(S / b["n"][t][act].double()[:, None]), 0, 0))
+                for rg in ridges:
+                    U = torch.linalg.solve(G + rg * torch.eye(G.size(0), device=G.device, dtype=G.dtype), rhs)
+                    reads[f"joint ridge {rg}"] = b["r"][t].double() @ U
+                    acc.setdefault((bi, f"erank joint {rg}"), []).append((erank(U[act]), 0, 0))
+                vn = F.normalize(v, dim=1)
+                for name, y in reads.items():
+                    cos = vn @ F.normalize(y, dim=0)
+                    hit = float(int(cos.argmax().item()) in src)
+                    margin = (cos[src].mean() - cos[[s_ for s_ in range(t + 1) if s_ not in src]].mean()).item()
+                    acc.setdefault((bi, name), []).append((hit, margin, len(src) / (t + 1)))
+            # effective rank of the static contents of the cells read at the picked queries
+            for (t, src, dist) in pick:
+                rho = b["q"][t] * b["w"]
+                act = rho > 1e-6 * rho.max()
+                mu = layer.mu.weight.t()[act].double()
+                wgt = (rho[act] / rho[act].sum()).double()
+                ev = torch.linalg.eigvalsh((wgt[:, None] * mu).t() @ mu).clamp_min(0)
+                acc.setdefault((bi, "static mu erank"), []).append(((ev.sum() ** 2 / (ev ** 2).sum()).item(), 0, 0))
+        del blocks
+        torch.cuda.empty_cache()
+    return {f"{bi}|{name}": np.mean(v, 0).tolist() for (bi, name), v in sorted(acc.items())}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("unified")
+    ap.add_argument("llama")
+    ap.add_argument("--what", default="attention,gain,interv,redund")
+    ap.add_argument("--windows", type=int, default=32)
+    ap.add_argument("--out", default="outputs/research/evals/mechanism.json")
+    args = ap.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    um = load(args.unified)[0].float()
+    lm = load(args.llama)[0].float()
+    rows, _ = val_windows(2048, 1024, dataset="tinystories")
+    rows = rows[torch.linspace(0, 2047, 256).long()]
+    res = {}
+    what = args.what.split(",")
+    if "attention" in what:
+        summary, counts = attention_analysis(um, lm, rows, args.windows)
+        res["attention"] = {"summary": summary, "counts": counts, "dist_buckets": DIST}
+        print("queries per distance bucket", counts)
+        for k in sorted(summary):
+            print(f"  {k:36s} " + " ".join(f"{v:7.4f}" for v in summary[k]), flush=True)
+    if "gain" in what:
+        ctxs, g = gain_analysis(um, lm, rows, max(args.windows, 128))
+        res["gain"] = {"ctx": ctxs, **g}
+        print("context   " + " ".join(f"{c:7d}" for c in ctxs))
+        for name, l in g.items():
+            print(f"{name:9s} " + " ".join(f"{v:7.4f}" for v in l) + "   gain " + " ".join(f"{l[0] - v:6.3f}" for v in l))
+    if "gainx" in what:
+        ctxs, g = gain_exact(um, lm, rows, 256)
+        res["gain_exact"] = {"ctx": ctxs, **g}
+        print("exact context C for every target (2048 targets)")
+        print("context   " + " ".join(f"{c:7d}" for c in ctxs))
+        for name, l in g.items():
+            print(f"{name:9s} " + " ".join(f"{v:7.4f}" for v in l) + "   gain " + " ".join(f"{l[0] - v:6.3f}" for v in l))
+    if "interv" in what:
+        res["interventions"] = intervention_analysis(um, rows, min(args.windows, 32))
+    if "redund" in what:
+        rr = redundancy_analysis(um, rows, min(args.windows, 16))
+        res["redundancy"] = rr
+        for bi, (div, pcos, erank, nact) in rr.items():
+            print(f"  block {bi}: content diversity {div:.3f}, evidence-profile cosine {pcos:.3f}, "
+                  f"effective rank of read contents {erank:.1f} over {nact} cells")
+    if "attention_strict" in what:
+        summary, counts = attention_analysis(um, lm, rows, args.windows, strict=True)
+        res["attention_strict"] = {"summary": summary, "counts": counts, "dist_buckets": DIST}
+        print("strict induction queries per distance bucket", counts)
+        for k in sorted(summary):
+            print(f"  {k:36s} " + " ".join(f"{v:7.4f}" for v in summary[k]), flush=True)
+    if "joint" in what:
+        jc = joint_counterfactual(um, rows, min(args.windows, 16), strict="strict" in args.what)
+        res["joint"] = jc
+        for key, (hit, margin, chance) in jc.items():
+            if "erank" in key or "static" in key:
+                print(f"  block {key.split('|')[0]:>2s} {key.split('|')[1]:18s} effective rank {hit:.1f}")
+            else:
+                print(f"  block {key.split('|')[0]:>2s} {key.split('|')[1]:18s} copy-source top-1 {hit:.3f}  "
+                      f"cosine margin {margin:+.3f}  (chance {chance:.3f})")
+    Path(args.out).write_text(json.dumps(res, indent=1, default=float) + "\n")
+
+
+if __name__ == "__main__":
+    main()
