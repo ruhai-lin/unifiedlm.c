@@ -62,8 +62,10 @@ stories42M 的训练预算（从 checkpoint 的 config 读出）：每步 131,07
 
 同卡同 batch 的 Llama-42M 是 179K（B=32 时 199K）。编译后一步的 CUDA 时间（参考形状）：UnifiedLM 132.5 ms，其中 GEMM 55.5、inductor 融合的逐元素与归约 29.5、快速记忆的 apply 13.5 和 scores 6.0、统计量 18.6、优化器 3.0；Llama-42M 91.0 ms，其中 GEMM 62.0、FlashAttention 9.1、逐元素 15.6。UnifiedLM 的 GEMM 反而更少，多出来的时间主要是 (B,T,M) 大小的 fp32 中间量（地址归一化 r、统计量 q、c 及其梯度）在显存里反复读写：每个 block 每步约 3.5 GB，统计量 kernel 已经跑到约 800 GB/s 的带宽上限。下一步是把地址归一化和统计量融合，只在显存里留下 bf16 的 s、q、k，预计每步省约 20 ms。
 
-**融合地址归一化、统计量和快速读取**（`kernel.fused_address_memory`，`model.py` 默认使用）。从 key 分数 s = Ku + b 一步到 (q·w, fast)：一个行 kernel 求 Z = ε + Σ relu(s)²，一个时间扫描 kernel 只写出 bf16 的 q、k、q·w 和每个块起点的 n；反向按块重算 r、k、n、c、q，最后一个行 kernel 做归一化的反向。fp32 的 r、q、c 及其梯度不再进出显存。与未融合路径在 BF16 下梯度差不超过 1.3e-3，FP64 整模型梯度测试四种组合都通过。
+**融合地址归一化、统计量和快速读取**（`kernel.fused_address_memory`，`model.py` 默认使用）。参考形状整步 137K tok/s（119.5 ms/步），比未融合的二次形式快 11%，比最初的分块实现共快 1.50 倍；同卡同 batch 的 Llama-42M 是 179K，差距从 2.0 倍缩到 1.3 倍。从 key 分数 s = Ku + b 一步到 (q·w, fast)：一个行 kernel 求 Z = ε + Σ relu(s)²，一个时间扫描 kernel 只写出 bf16 的 q、k、q·w 和每个块起点的 n；反向按块重算 r、k、n、c、q，最后一个行 kernel 做归一化的反向。fp32 的 r、q、c 及其梯度不再进出显存。与未融合路径在 BF16 下梯度差不超过 1.3e-3，FP64 整模型梯度测试四种组合都通过。
 
 快速读取的二次形式已经接近张量核峰值：每 block 的 apply 约 86 GFLOP、1.35 ms（约 64 TFLOPS），scores 约 43 GFLOP、0.6 ms。剩下能省的只有 FLOP 本身。反向里 dq = dP·K、dk = dPᵀ·Q 的输出只有地址非零处（约 9%）真正被用到，但 64×64 的输出块没有全零的，参考形状下按块跳过最多省约 1.4 倍；M=16K 时 64 个 token 的并集只占约 20%，这条路才值得做。
 
 **GPU 递推解码 v1**（`research/infer_gpu.py`，PyTorch）。批量精确稀疏解码与 `forward_recurrent` 的 logits 最大差 2.3e-5（FP32）；同时带一个 K/V cache + SDPA 的 Llama 解码作对照。吞吐测试等空闲的 GPU。
+
+**学习率探针（300M token，WSD，2048 个验证窗口）。** 8e-3：1.1344；2e-3：1.1559。短预算下更大的学习率更好；正式训练用的 4e-3 在两者之间，稳定期里 8e-3 在 1500 步以后反而略差，所以长预算暂不改。

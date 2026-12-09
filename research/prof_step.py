@@ -18,11 +18,13 @@ from torch.profiler import ProfilerActivity, profile  # noqa: E402
 
 def group(name):
     n = name.lower()
-    for key, label in (("_scores_kernel", "fast read: scores"), ("_apply_kernel", "fast read: apply"),
+    for key, label in (("_scores_kernel", "fast read: scores"), ("multi_tensor", "optimizer"), ("_apply_kernel", "fast read: apply"),
                        ("_fwd_stats", "stats fwd"), ("_bwd_stats", "stats bwd"), ("_la_", "fast read: chunked"),
                        ("flash", "attention (flash)"), ("fmha", "attention (flash)"), ("attention", "attention (flash)"),
                        ("gemm", "GEMM"), ("cutlass", "GEMM"), ("xmma", "GEMM"), ("ampere", "GEMM"), ("sm80", "GEMM"),
                        ("cublas", "GEMM"), ("adam", "optimizer"), ("multi_tensor", "optimizer"),
+                       ("_fwd_fused", "address+stats fwd (fused)"), ("_bwd_fused", "address+stats bwd (fused)"),
+                       ("_rowsum", "address row sums (fused)"), ("_ds_kernel", "address normalisation bwd (fused)"),
                        ("triton_", "fused elementwise / reductions (inductor)"), ("nll", "cross-entropy"),
                        ("softmax", "cross-entropy"), ("embedding", "embedding")):
         if key in n:
