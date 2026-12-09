@@ -292,6 +292,67 @@ class LlamaDecoder:
         return m.output(m.norm(x))[:, 0]
 
 
+class LlamaGraphDecoder:
+    """K/V-cache decoding with static shapes (cache of max_len, attention over it with a length mask), captured in a
+    CUDA graph, so the Transformer gets the same launch-free treatment as FastDecoder. The step attends over the
+    whole cache, so set max_len to the context length being measured."""
+
+    def __init__(self, model, batch, max_len, dtype=torch.bfloat16, start=0):
+        from llama_model import apply_rotary_emb
+        self.rot = apply_rotary_emb
+        self.m = model.to(dtype)
+        p = model.params
+        self.B, self.H, self.hd, self.T = batch, p.n_heads, p.dim // p.n_heads, max_len
+        dev = model.tok_embeddings.weight.device
+        self.k = torch.zeros(p.n_layers, batch, self.H, max_len, self.hd, device=dev, dtype=dtype)
+        self.v = torch.zeros_like(self.k)
+        self.pos = torch.full((1,), start, device=dev, dtype=torch.long)
+        self.ar = torch.arange(max_len, device=dev)
+        self.fc = model.freqs_cos[:max_len].to(dtype) if model.freqs_cos.size(0) >= max_len else None
+        if self.fc is None:   # positions beyond the trained context: extend the tables (speed only)
+            from llama_model import precompute_freqs_cis
+            c, s_ = precompute_freqs_cis(self.hd, max_len)
+            self.fc, self.fs = c.to(dev, dtype), s_.to(dev, dtype)
+        else:
+            self.fs = model.freqs_sin[:max_len].to(dtype)
+        self.tokens = torch.zeros(batch, device=dev, dtype=torch.long)
+        self.g, self.out = None, None
+
+    def _step(self):
+        m, B = self.m, self.B
+        x = m.tok_embeddings(self.tokens)[:, None, :]
+        fc, fs = self.fc[self.pos], self.fs[self.pos]
+        mask = (self.ar <= self.pos)[None, None, None, :]
+        for li, layer in enumerate(m.layers):
+            at = layer.attention
+            h = layer.attention_norm(x)
+            q = at.wq(h).view(B, 1, self.H, self.hd)
+            k = at.wk(h).view(B, 1, self.H, self.hd)
+            v = at.wv(h).view(B, 1, self.H, self.hd)
+            q, k = self.rot(q, k, fc, fs)
+            self.k[li].index_copy_(2, self.pos, k.transpose(1, 2).to(self.k.dtype))
+            self.v[li].index_copy_(2, self.pos, v.transpose(1, 2))
+            o = F.scaled_dot_product_attention(q.transpose(1, 2).to(self.k.dtype), self.k[li], self.v[li], attn_mask=mask)
+            x = x + at.wo(o.transpose(1, 2).reshape(B, 1, -1))
+            x = x + layer.feed_forward(layer.ffn_norm(x))
+        self.pos += 1
+        return m.output(m.norm(x))[:, 0]
+
+    @torch.no_grad()
+    def step(self, tokens):
+        self.tokens.copy_(tokens)
+        if self.g is None:
+            p0 = self.pos.clone()
+            for _ in range(2):
+                self._step()
+            self.g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.g):
+                self.out = self._step()
+            self.pos.copy_(p0)
+        self.g.replay()
+        return self.out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
@@ -300,6 +361,7 @@ def main():
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--batches", default="1,8,32,128")
     ap.add_argument("--steps", type=int, default=256)
+    ap.add_argument("--ctx", default="", help="context lengths for the graph decoders, e.g. 128,1024,4096")
     args = ap.parse_args()
     from eval_windows import load
     model, c = load(args.ckpt)
@@ -346,6 +408,30 @@ def main():
                 del dec
                 torch.cuda.empty_cache()
             print(f"batch {B}, {args.steps} steps: " + ", ".join(res), flush=True)
+        for T in [int(t) for t in args.ctx.split(",") if t]:   # graph decoders at a given context position
+            for B in [int(b) for b in args.batches.split(",")]:
+                tok = torch.randint(0, 32000, (B,), device="cuda")
+                res = []
+                for name, mk in (("unified sparse", lambda: FastDecoder(model, B, torch.bfloat16)),
+                                 ("llama graph", (lambda: LlamaGraphDecoder(lm, B, T + args.steps + 8, torch.bfloat16, T))
+                                  if lm else None)):
+                    if mk is None:
+                        continue
+                    try:
+                        dec = mk()
+                        for _ in range(4):
+                            dec.step(tok)
+                        torch.cuda.synchronize()
+                        t0 = time.time()
+                        for _ in range(args.steps):
+                            dec.step(tok)
+                        torch.cuda.synchronize()
+                        res.append(f"{name} {B * args.steps / (time.time() - t0):,.0f} tok/s")
+                        del dec
+                    except torch.OutOfMemoryError:
+                        res.append(f"{name} OOM")
+                    torch.cuda.empty_cache()
+                print(f"context {T}, batch {B}: " + ", ".join(res), flush=True)
 
 
 if __name__ == "__main__":
