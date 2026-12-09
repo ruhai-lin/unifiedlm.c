@@ -29,6 +29,8 @@ import triton.language as tl
 CHUNK = 64
 FAST_READ = os.environ.get("UNIFIEDLM_FAST_READ", "auto")
 FUSED = os.environ.get("UNIFIEDLM_FUSED", "1") == "1"   # model.py: fused address + memory (fused_address_memory)
+# dtype of the (B,T,M) gradients the fused backward passes between its kernels (dq, dk of the fast read; dr, dk_t)
+GRAD_DTYPE = {"fp32": torch.float32, "bf16": torch.bfloat16}[os.environ.get("UNIFIEDLM_GRAD_DTYPE", "fp32")]
 
 
 @triton.autotune(configs=[triton.Config({"BK": bk, "BV": bv}, num_warps=nw, num_stages=ns)
@@ -436,19 +438,19 @@ def _bwd_fused_kernel(s_ptr, z_ptr, nck_ptr, w_ptr, g_ptr, dqf_ptr, dqo_ptr, dkf
         _, n_t = tl.associative_scan((decay, x), 0, _decay_combine)
         c = w[None, :] + n_t
         q = r / c
-        dqf = tl.load(dqf_ptr + off, mask=m, other=0.)
+        dqf = tl.load(dqf_ptr + off, mask=m, other=0.).to(tl.float32)
         dq = dqf
         if HAS_DQO:
             dqw = tl.load(dqo_ptr + off, mask=m, other=0.).to(tl.float32)
             dq += dqw * w[None, :]
             dw += tl.sum(tl.where(m, q * dqw, 0.), axis=0)
-        dkf = tl.load(dkf_ptr + off, mask=m, other=0.)
+        dkf = tl.load(dkf_ptr + off, mask=m, other=0.).to(tl.float32)
         dc = tl.where(m, -dq * q / c, 0.)
         L = tl.minimum(C, T - j * C)
         xr = tl.where(o_c[:, None] == L - 1, dc + lam * carry[None, :], dc)
         _, dkc = tl.associative_scan((decay, xr), 0, _decay_combine, reverse=True)
-        tl.store(drd_ptr + off, dq / c, mask=m)
-        tl.store(dkt_ptr + off, dkf + dkc, mask=m)
+        tl.store(drd_ptr + off, (dq / c).to(drd_ptr.dtype.element_ty), mask=m)
+        tl.store(dkt_ptr + off, (dkf + dkc).to(dkt_ptr.dtype.element_ty), mask=m)
         tpos = t.to(tl.float32)[:, None]
         dg += tl.sum(tl.where(m, tpos * (q * dqf - k * dkf + dc * (c - w[None, :]) - k * dkc), 0.), axis=0)
         dw += tl.sum(tl.where(m, dc, 0.), axis=0)
@@ -469,7 +471,8 @@ def _ds_kernel(s_ptr, z_ptr, drd_ptr, dkt_ptr, ds_ptr, dz_ptr, T, M, BM: tl.cons
     z = tl.load(z_ptr + row)
     s = tl.load(s_ptr + base + o, mask=mm, other=0.).to(tl.float32)
     a = tl.maximum(s, 0.)
-    dr = tl.load(drd_ptr + base + o, mask=mm, other=0.) + tl.load(dkt_ptr + base + M + o, mask=mm & (t + 1 < T), other=0.)
+    dr = (tl.load(drd_ptr + base + o, mask=mm, other=0.).to(tl.float32)
+          + tl.load(dkt_ptr + base + M + o, mask=mm & (t + 1 < T), other=0.).to(tl.float32))
     rowdot = tl.sum(dr * a * a, axis=0) / z
     tl.store(ds_ptr + base + o, (2. * a * (dr - rowdot) / z).to(ds_ptr.dtype.element_ty), mask=mm)
     tl.store(dz_ptr + row, -rowdot / z)
@@ -509,14 +512,15 @@ class FusedAddressMemory(torch.autograd.Function):
         do16 = dfast.to(torch.bfloat16).contiguous()
         if P is not None:
             dP = _scores(do16, v16, g1)
-            dqf = _apply(dP, k16, False, torch.float32)
-            dkf = _apply(dP, q16, True, torch.float32)
+            dqf = _apply(dP, k16, False, GRAD_DTYPE)
+            dkf = _apply(dP, q16, True, GRAD_DTYPE)
             dv = _apply(P, do16, True, dfast.dtype)
         else:
             dqf = _la(do16, v16, k16, g1, out_dtype=torch.float32)
             dkf = _la(v16, do16, q16, g1, reverse=True, out_dtype=torch.float32)
             dv = _la(k16, q16, do16, g1, reverse=True, out_dtype=dfast.dtype)
-        drd, dkt = torch.empty_like(dqf), torch.empty_like(dqf)
+        drd = torch.empty(B, T, M, device=s.device, dtype=GRAD_DTYPE)
+        dkt = torch.empty_like(drd)
         dg = torch.zeros(1, device=s.device, dtype=torch.float32)
         dw = torch.zeros(M, device=s.device, dtype=torch.float32)
         dqo = dq_out.contiguous() if dq_out is not None else dqf
