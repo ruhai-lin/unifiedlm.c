@@ -103,7 +103,7 @@ def main():
     model.load_state_dict(ck["model"])
     model.eval()
     torch.backends.cuda.matmul.allow_tf32 = False
-    rows, _ = val_windows(cfg["final_eval_windows"], cfg["seq_len"])
+    rows, _ = val_windows(cfg["final_eval_windows"], cfg["seq_len"], dataset=cfg.get("dataset", "fineweb"))
     rows = rows[torch.linspace(0, len(rows) - 1, args.windows).long()]
     nc = int(round(math.sqrt(M)))
     index = []
@@ -115,7 +115,7 @@ def main():
     res = {"M": M, "A": args.A, "clusters": nc}
     # query-space index: cluster the queries u of held-out windows, keep for each query cluster the L cells most
     # often in its queries' top-A; a query scans the lists of its p nearest query clusters
-    build = val_windows(cfg["final_eval_windows"], cfg["seq_len"])[0][1::max(1, cfg["final_eval_windows"] // 64)][:64]
+    build = val_windows(cfg["final_eval_windows"], cfg["seq_len"], dataset=cfg.get("dataset", "fineweb"))[0][1::max(1, cfg["final_eval_windows"] // 64)][:64]
     qidx = []
     with torch.no_grad():
         us = [[] for _ in model.layers]

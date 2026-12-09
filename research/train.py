@@ -1,5 +1,7 @@
 """
-Research trainer for UnifiedLM on FineWeb-Edu (Llama 2 32K tokenizer, data/FineWebEdu_10BT, last shard = val).
+Research trainer for UnifiedLM (and the baselines of research/baselines.py) with the Llama 2 32K tokenizer on
+  --dataset fineweb      FineWeb-Edu, data/FineWebEdu_10BT, last shard = val (fineweb.py)
+  --dataset tinystories  llama2.c's TinyStories shards and loader, data/TinyStories_all_data, first shard = val
 
 Differences from the root train.py, all for experiments rather than the standard recipe:
   * warmup-stable-decay schedule (linear warmup, constant, linear decay to 0 over the last --decay_frac),
@@ -8,7 +10,10 @@ Differences from the root train.py, all for experiments rather than the standard
   * mu (the static cell contents) excluded from weight decay by default (--mu_wd), 1-D parameters as before;
   * a manifest per run (git commit, dirty diff hash, argv, config, host) so every result can be reproduced;
   * diagnostics on fixed validation windows: per-block forgetting horizon, address mass concentration
-    (cells holding 90% / 99% of the address mass), dead cells, null mass, fast-memory share.
+    (cells holding 90% / 99% of the address mass), dead cells, null mass, fast-memory share;
+  * checkpoints at token milestones (--save_tokens) and --resume from one with a new --tokens budget, which
+    continues the stable phase (llama2.c's loader restarts its sample order on resume, as in llama2.c);
+  * cumulative training time (evaluation excluded) in every metrics row, for loss-versus-time curves.
 
   python research/train.py --out_dir outputs/research/b3-relu2-M1024-lr1e-3 --hidden_dim 1024 --lr 1e-3 --wandb
 """
@@ -34,7 +39,8 @@ import torch.nn.functional as F  # noqa: E402
 
 import addressing  # noqa: E402
 import forgetting  # noqa: E402
-from fineweb import DATA_DIR, Task  # noqa: E402
+import fineweb  # noqa: E402
+import tinystories  # noqa: E402
 from model import ModelArgs, UnifiedLM  # noqa: E402
 
 
@@ -46,9 +52,14 @@ def git_state():
             "dirty": bool(diff.strip()), "diff_sha1": hashlib.sha1(diff.encode()).hexdigest() if diff.strip() else None}
 
 
-def val_windows(n, T, bos=1):
+DATASETS = {"fineweb": (fineweb.DATA_DIR, -1, fineweb.Task),
+            "tinystories": (os.path.join(tinystories.DATA_CACHE_DIR, "TinyStories_all_data"), 0, tinystories.Task)}
+
+
+def val_windows(n, T, bos=1, dataset="fineweb"):
     """n fixed windows of T+1 tokens spread evenly over the validation shard (the same for every run)."""
-    shard = sorted(glob.glob(os.path.join(DATA_DIR, "*.bin")))[-1]
+    data_dir, val_index, _ = DATASETS[dataset]
+    shard = sorted(glob.glob(os.path.join(data_dir, "*.bin")))[val_index]
     m = np.memmap(shard, dtype=np.uint16, mode="r")
     starts = np.linspace(0, len(m) - T - 2, n).astype(np.int64)
     return torch.from_numpy(np.stack([m[s:s + T + 1].astype(np.int64) for s in starts])), shard
@@ -117,6 +128,7 @@ def diagnostics(model, rows):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out_dir", required=True)
+    p.add_argument("--dataset", choices=sorted(DATASETS), default="fineweb")
     p.add_argument("--dim", type=int, default=288)
     p.add_argument("--n_layers", type=int, default=12)
     p.add_argument("--hidden_dim", type=int, default=1024, help="cells per block (M)")
@@ -150,6 +162,8 @@ def main():
     p.add_argument("--eval_windows", type=int, default=512)
     p.add_argument("--final_eval_windows", type=int, default=2048)
     p.add_argument("--save_fracs", default="0.5,0.8,1.0")
+    p.add_argument("--save_tokens", default="", help="comma-separated token counts to checkpoint at, e.g. 1e8,5e8")
+    p.add_argument("--resume", default="", help="checkpoint to continue from (model, optimizer, step)")
     p.add_argument("--compile", type=int, default=1)
     p.add_argument("--wandb", action="store_true")
     p.add_argument("--wandb_group", default=None)
@@ -157,7 +171,7 @@ def main():
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    if (out / "result.json").exists():
+    if (out / "result.json").exists() and not args.resume:
         print(f"{out} already finished")
         return
     torch.manual_seed(args.seed)
@@ -199,7 +213,14 @@ def main():
     assert accum * args.micro_batch * args.seq_len == args.batch_tokens
     steps = int(round(args.tokens / args.batch_tokens))
     decay_start = int(steps * (1 - args.decay_frac))
-    saves = sorted({int(round(float(f) * steps)) for f in args.save_fracs.split(",")})
+    saves = {int(round(float(f) * steps)) for f in args.save_fracs.split(",") if f}
+    saves |= {int(round(float(t) / args.batch_tokens)) for t in args.save_tokens.split(",") if t}
+    start, train_time = 0, 0.0
+    if args.resume:
+        ck = torch.load(args.resume, map_location="cuda")
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["optimizer"])
+        start, train_time = ck["step"], ck.get("train_time", 0.0)
 
     def lr_at(s):
         if s < args.warmup:
@@ -208,7 +229,7 @@ def main():
             return args.lr
         return args.lr * max(0.0, (steps - s) / max(1, steps - decay_start))
 
-    vrows, vshard = val_windows(args.final_eval_windows, args.seq_len)
+    vrows, vshard = val_windows(args.final_eval_windows, args.seq_len, dataset=args.dataset)
     eval_rows = vrows[np.linspace(0, len(vrows) - 1, args.eval_windows).astype(np.int64)]
     diag_rows = vrows[:8]
     config = {**vars(args), "params": n_params, "steps": steps, "accum": accum, "decay_start": decay_start,
@@ -235,12 +256,12 @@ def main():
                 run.log(row, step=row["step"])
 
     fwd = torch.compile(model) if args.compile else model
-    batches = Task.iter_batches(batch_size=args.micro_batch, device="cuda", num_workers=2,
-                                split="train", max_seq_len=args.seq_len, vocab_size=32000, vocab_source="llama2")
+    batches = DATASETS[args.dataset][2].iter_batches(batch_size=args.micro_batch, device="cuda", num_workers=2, split="train",
+                                                     max_seq_len=args.seq_len, vocab_size=32000, vocab_source="llama2")
     emit(f"{args.arch}/{args.addressing} M={args.hidden_dim}: {n_params:,} params, {steps} steps x {args.batch_tokens} tokens, "
-         f"lr {args.lr}, decay from step {decay_start}, accum {accum}")
+         f"lr {args.lr}, decay from step {decay_start}, accum {accum}" + (f", resumed at step {start}" if start else ""))
     t0 = time.time()
-    for step in range(steps):
+    for step in range(start, steps):
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
         loss_acc = 0.0
@@ -262,16 +283,18 @@ def main():
         if done % args.log_interval == 0:
             dt = (time.time() - t0) / args.log_interval
             t0 = time.time()
+            train_time += dt * args.log_interval
             row = {"step": done, "tokens": done * args.batch_tokens, "train_loss": loss_acc, "lr": lr_at(step),
-                   "grad_norm": gnorm.item(), "tok_per_s": args.batch_tokens / dt,
+                   "grad_norm": gnorm.item(), "tok_per_s": args.batch_tokens / dt, "train_time": train_time,
                    "lam/log_rate_grad_mean": sum(lam_g) / len(lam_g)}
             emit(f"step {done}/{steps}: loss {loss_acc:.4f}, lr {lr_at(step):.2e}, {args.batch_tokens / dt:,.0f} tok/s", row)
             if not math.isfinite(loss_acc):
                 emit("diverged")
                 break
+        pause = time.time()   # evaluation and checkpointing do not count as training time
         if done % args.eval_interval == 0 or done == steps:
             val = evaluate(model, eval_rows, args.micro_batch)
-            row = {"step": done, "tokens": done * args.batch_tokens, "val_loss": val}
+            row = {"step": done, "tokens": done * args.batch_tokens, "val_loss": val, "train_time": train_time}
             if args.arch == "unified":
                 row.update(diagnostics(model, diag_rows))
                 emit(f"step {done}: val {val:.4f}, horizon {row['lam/horizon_mean']:.0f}, a90 {row['addr/a90_mean']:.0f}, "
@@ -279,8 +302,9 @@ def main():
             else:
                 emit(f"step {done}: val {val:.4f}", row)
         if done in saves:
-            torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(), "step": done, "config": config},
-                       out / f"ckpt_{done:06d}.pt")
+            torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(), "step": done, "config": config,
+                        "train_time": train_time}, out / f"ckpt_{done:06d}.pt")
+        t0 += time.time() - pause
     final = evaluate(model, vrows, args.micro_batch)
     result = {"final_val_loss": final, "val_windows": len(vrows), "steps": done, "params": n_params, **config}
     emit(f"final val loss {final:.4f} over {len(vrows)} windows")

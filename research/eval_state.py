@@ -134,7 +134,7 @@ def main():
     model.load_state_dict(ck["model"])
     model.eval()
     torch.backends.cuda.matmul.allow_tf32 = False
-    rows, _ = val_windows(cfg["final_eval_windows"], cfg["seq_len"])
+    rows, _ = val_windows(cfg["final_eval_windows"], cfg["seq_len"], dataset=cfg.get("dataset", "fineweb"))
     rows = rows[torch.linspace(0, len(rows) - 1, args.windows).long()]
     if args.points:
         return points(model, rows, args)

@@ -52,7 +52,7 @@ def main():
     args = ap.parse_args()
     model, c = load(args.ckpt)
     torch.backends.cuda.matmul.allow_tf32 = False
-    rows, _ = val_windows(c["final_eval_windows"], c["seq_len"])
+    rows, _ = val_windows(c["final_eval_windows"], c["seq_len"], dataset=c.get("dataset", "fineweb"))
     rows = rows[torch.linspace(0, len(rows) - 1, args.windows).long()]
     per_window, pos = [], torch.zeros(c["seq_len"])
     with torch.no_grad(), torch.autocast("cuda", enabled=False):

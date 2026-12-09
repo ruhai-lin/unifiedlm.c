@@ -27,7 +27,7 @@ addressing.install(m, c["addressing"])
 forgetting.install(m, c.get("forgetting", "block"), c.get("cell_param", "beta"), c.get("h_min", 4.0), c.get("h_max"))
 m.load_state_dict(ck["model"])
 m.eval()
-rows, _ = val_windows(a.windows, a.T)
+rows, _ = val_windows(a.windows, a.T, dataset=c.get("dataset", "fineweb"))
 edges = [0, 256, 1024, 2048, a.T]
 tot = torch.zeros(len(edges) - 1)
 with torch.no_grad():
