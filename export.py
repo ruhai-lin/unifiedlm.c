@@ -99,6 +99,12 @@ def model_export(model, filepath, version=1):
 def load_checkpoint(path):
     checkpoint = torch.load(path, map_location="cpu")
     model_args = checkpoint.get("model_args")
+    if model_args is None and "config" in checkpoint:   # research/train.py checkpoint (block forgetting, relu2)
+        c = checkpoint["config"]
+        assert c.get("arch", "unified") == "unified" and c.get("addressing", "relu2") == "relu2" \
+            and c.get("forgetting", "block") == "block", "only the frozen UnifiedLM definition exports to run.c"
+        model_args = dict(dim=c["dim"], n_layers=c["n_layers"], hidden_dim=c["hidden_dim"], vocab_size=32000,
+                          max_seq_len=c["seq_len"], prior=c["prior"])
     if model_args is None:
         raise ValueError(f"{path} does not contain model_args")
     model = UnifiedLM(ModelArgs(**model_args))

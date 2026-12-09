@@ -39,6 +39,19 @@ typedef struct {
     float *U;              // (n_layers, dim, hidden_dim) slot contents
     float *c;              // (n_layers, hidden_dim) slot evidence mass
     float *r_prev;         // (n_layers, hidden_dim) write address = read address at t-1
+    // exact sparse execution (-e sparse): only cells with nonzero address are read or written; the fast
+    // evidence S_a = U_a - w_a mu_a and n_a = c_a - w_a decay lazily, lam^(t - tau_a) applied on touch
+    int sparse;
+    int pos;               // tokens processed
+    float *wmu;            // (n_layers, hidden_dim, dim) w_a mu_a, cell-major
+    float *S;              // (n_layers, hidden_dim, dim) fast evidence, cell-major
+    float *n;              // (n_layers, hidden_dim)
+    int *tau;              // (n_layers, hidden_dim) time of the last write, -1 = never written
+    int *prev_idx;         // (n_layers, hidden_dim) support of r_{t-1}
+    int *prev_cnt;         // (n_layers)
+    int *cur_idx;          // (hidden_dim) support of r_t
+    float *cur_dk;         // (hidden_dim) lam^(t - tau_a) for the current support, 0 if never written
+    float *pw;             // (n_layers, seq_len + 1) lam^k
 } RunState;
 
 typedef struct {
@@ -110,12 +123,24 @@ static void malloc_run_state(RunState *s, const Config *p) {
     s->U = xcalloc((size_t)p->n_layers * p->dim * p->hidden_dim, sizeof(float));
     s->c = xcalloc((size_t)p->n_layers * p->hidden_dim, sizeof(float));
     s->r_prev = xcalloc((size_t)p->n_layers * p->hidden_dim, sizeof(float));
+    size_t lm = (size_t)p->n_layers * p->hidden_dim;
+    s->wmu = xcalloc(lm * p->dim, sizeof(float));
+    s->S = xcalloc(lm * p->dim, sizeof(float));
+    s->n = xcalloc(lm, sizeof(float));
+    s->tau = xcalloc(lm, sizeof(int));
+    s->prev_idx = xcalloc(lm, sizeof(int));
+    s->prev_cnt = xcalloc(p->n_layers, sizeof(int));
+    s->cur_idx = xcalloc(p->hidden_dim, sizeof(int));
+    s->cur_dk = xcalloc(p->hidden_dim, sizeof(float));
+    s->pw = xcalloc((size_t)p->n_layers * (p->seq_len + 1), sizeof(float));
 }
 
 static void free_run_state(RunState *s) {
     free(s->x); free(s->h); free(s->u); free(s->v); free(s->y);
     free(s->r); free(s->q); free(s->logits);
     free(s->conv_state); free(s->U); free(s->c); free(s->r_prev);
+    free(s->wmu); free(s->S); free(s->n); free(s->tau); free(s->prev_idx); free(s->prev_cnt);
+    free(s->cur_idx); free(s->cur_dk); free(s->pw);
 }
 
 static void reset_state(UnifiedLM *model) {
@@ -135,6 +160,27 @@ static void reset_state(UnifiedLM *model) {
     }
     memset(s->r_prev, 0, (size_t)p->n_layers * m * sizeof(float));
     if (kw > 0) memset(s->conv_state, 0, (size_t)p->n_layers * dim * kw * sizeof(float));
+    for (int l = 0; l < p->n_layers; l++) {
+        float *base = w->layers + (size_t)l * w->layer_stride;
+        float *mu = base + dim + (size_t)dim * p->conv_size + (size_t)m * dim + m;
+        float *wa = mu + (size_t)dim * m + (size_t)dim * dim;
+        float lam = wa[m];
+        float *wmu = s->wmu + (size_t)l * m * dim;
+        for (int a = 0; a < m; a++)
+            for (int i = 0; i < dim; i++) wmu[(size_t)a * dim + i] = wa[a] * mu[(size_t)i * m + a];
+        float *pw = s->pw + (size_t)l * (p->seq_len + 1);
+        pw[0] = 1.0f;
+        for (int k = 1; k <= p->seq_len; k++) pw[k] = pw[k - 1] * lam;
+    }
+    memset(s->S, 0, (size_t)p->n_layers * m * dim * sizeof(float));
+    memset(s->n, 0, (size_t)p->n_layers * m * sizeof(float));
+    for (size_t i = 0; i < (size_t)p->n_layers * m; i++) s->tau[i] = -1;
+    memset(s->prev_cnt, 0, p->n_layers * sizeof(int));
+    s->pos = 0;
+}
+
+static inline float decay_pow(const float *pw, int seq_len, float lam, int k) {
+    return k <= seq_len ? pw[k] : powf(lam, (float)k);
 }
 
 static void read_checkpoint(const char *path, UnifiedLM *model) {
@@ -237,6 +283,55 @@ static float *forward(UnifiedLM *model, int token) {
 
         // write: value v_t under the previous address, decaying toward the prior
         matmul(s->v, s->h, val, dim, dim);
+        if (s->sparse) {
+            const float *pw = s->pw + (size_t)l * (p->seq_len + 1);
+            float *wmu = s->wmu + (size_t)l * m * dim;
+            float *S = s->S + (size_t)l * m * dim;
+            float *nn = s->n + (size_t)l * m;
+            int *tau = s->tau + (size_t)l * m;
+            int *pidx = s->prev_idx + (size_t)l * m;
+            int t = s->pos;
+            // write r_{t-1} (x) v_t into the cells of the previous support
+            #pragma omp parallel for if (s->prev_cnt[l] > 32)
+            for (int j = 0; j < s->prev_cnt[l]; j++) {
+                int a = pidx[j];
+                float ra = r_prev[a];
+                float *Sa = S + (size_t)a * dim;
+                if (tau[a] < 0) {
+                    for (int i = 0; i < dim; i++) Sa[i] = ra * s->v[i];
+                    nn[a] = ra;
+                } else {
+                    float dk = decay_pow(pw, p->seq_len, lam, t - tau[a]);
+                    for (int i = 0; i < dim; i++) Sa[i] = dk * Sa[i] + ra * s->v[i];
+                    nn[a] = dk * nn[a] + ra;
+                }
+                tau[a] = t;
+            }
+            // read the current support: y = sum_a r_a / (w_a + lam^dt n_a) * (w_a mu_a + lam^dt S_a)
+            int cnt = 0;
+            for (int a = 0; a < m; a++) if (s->r[a] > 0.0f) s->cur_idx[cnt++] = a;
+            for (int j = 0; j < cnt; j++) {
+                int a = s->cur_idx[j];
+                float dk = tau[a] < 0 ? 0.0f : decay_pow(pw, p->seq_len, lam, t - tau[a]);
+                s->cur_dk[j] = dk;
+                s->q[j] = s->r[a] / (wa[a] + dk * nn[a]);   // q holds the per-support coefficient here
+            }
+            #pragma omp parallel for if (dim > 256)
+            for (int i = 0; i < dim; i++) {
+                float yi = 0.0f;
+                for (int j = 0; j < cnt; j++) {
+                    size_t o = (size_t)s->cur_idx[j] * dim + i;
+                    yi += s->q[j] * (wmu[o] + s->cur_dk[j] * S[o]);
+                }
+                s->y[i] = yi;
+            }
+            // r_t becomes the next write address
+            for (int j = 0; j < s->prev_cnt[l]; j++) r_prev[pidx[j]] = 0.0f;
+            for (int j = 0; j < cnt; j++) { int a = s->cur_idx[j]; r_prev[a] = s->r[a]; pidx[j] = a; }
+            s->prev_cnt[l] = cnt;
+            for (int i = 0; i < dim; i++) s->x[i] += s->y[i];
+            continue;
+        }
         for (int a = 0; a < m; a++) {
             c[a] = lam * c[a] + (1.0f - lam) * wa[a] + r_prev[a];
             s->q[a] = s->r[a] / c[a];
@@ -259,6 +354,7 @@ static float *forward(UnifiedLM *model, int token) {
         for (int i = 0; i < dim; i++) s->x[i] += s->y[i];
     }
 
+    s->pos++;
     rmsnorm(s->x, s->x, w->rms_final_weight, dim, eps);
     matmul(s->logits, s->x, w->wcls, dim, p->vocab_size);
     return s->logits;
@@ -572,7 +668,7 @@ static void generate(UnifiedLM *model, Tokenizer *tokenizer, Sampler *sampler, c
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: run <checkpoint> [-z tokenizer.bin] [-t temperature] [-p topp] [-s seed] [-n steps] [-i prompt]\n");
+        fprintf(stderr, "Usage: run <checkpoint> [-z tokenizer.bin] [-t temperature] [-p topp] [-s seed] [-n steps] [-i prompt] [-e sparse|dense]\n");
         return 1;
     }
     const char *checkpoint = argv[1];
@@ -581,10 +677,11 @@ int main(int argc, char **argv) {
     float topp = 0.9f;
     int steps = 256;
     const char *prompt = "";
+    int sparse = 1;
     unsigned long long rng_seed = (unsigned long long)time(NULL);
     for (int i = 2; i < argc; i += 2) {
         if (i + 1 >= argc || argv[i][0] != '-') {
-            fprintf(stderr, "Usage: run <checkpoint> [-z tokenizer.bin] [-t temperature] [-p topp] [-s seed] [-n steps] [-i prompt]\n");
+            fprintf(stderr, "Usage: run <checkpoint> [-z tokenizer.bin] [-t temperature] [-p topp] [-s seed] [-n steps] [-i prompt] [-e sparse|dense]\n");
             return 1;
         }
         if (argv[i][1] == 'z') tokenizer_path = argv[i + 1];
@@ -593,6 +690,7 @@ int main(int argc, char **argv) {
         else if (argv[i][1] == 's') rng_seed = strtoull(argv[i + 1], NULL, 10);
         else if (argv[i][1] == 'n') steps = atoi(argv[i + 1]);
         else if (argv[i][1] == 'i') prompt = argv[i + 1];
+        else if (argv[i][1] == 'e') sparse = strcmp(argv[i + 1], "dense") != 0;
         else {
             fprintf(stderr, "unknown option %s\n", argv[i]);
             return 1;
@@ -602,6 +700,7 @@ int main(int argc, char **argv) {
     UnifiedLM model = {0};
     read_checkpoint(checkpoint, &model);
     malloc_run_state(&model.state, &model.config);
+    model.state.sparse = sparse;
     reset_state(&model);
     if (steps <= 0 || steps > model.config.seq_len) steps = model.config.seq_len;
 

@@ -7,6 +7,7 @@ UnifiedLM blocks, and the FFN width h chosen so that the total parameter count e
 
   llama        llama2.c Transformer (RoPE, SwiGLU FFN), d/48 heads
   llama-relu2  the same with a relu^2 FFN (two matrices), the control for sparse FFN execution
+  llama2c      llama2.c's Transformer at its own shape (not matched), e.g. stories42M
   gdn          Gated DeltaNet from flash-linear-attention (needs the SSM_IMC_NATURE venv: fla 0.5.1), SwiGLU FFN,
                d/48 heads of key dim 48, expand_v 2, short conv
 All expose forward(tokens, targets) -> logits and .last_loss like UnifiedLM.
@@ -49,7 +50,14 @@ class _GDN(nn.Module):
 
 
 def build(arch, match_M, d=288, n_blocks=12, vocab=32000, seq_len=1024):
-    """Returns (model, h) with parameters matched to UnifiedLM(d, n_blocks, match_M)."""
+    """Returns (model, h, target params) with parameters matched to UnifiedLM(d, n_blocks, match_M).
+    arch "llama2c" is not matched: llama2.c's own Transformer shape (d, n_blocks layers, d/64 heads, SwiGLU of
+    width 4d*2/3 rounded up to 32), e.g. d=512, 8 layers = stories42M."""
+    if arch == "llama2c":
+        from llama_model import ModelArgs, Transformer
+        model = Transformer(ModelArgs(dim=d, n_layers=n_blocks, n_heads=d // 64, n_kv_heads=d // 64, vocab_size=vocab,
+                                      multiple_of=32, max_seq_len=seq_len))
+        return model, None, sum(p.numel() for p in model.parameters())
     target = unified_params(d, n_blocks, match_M, vocab, seq_len)
     layers = n_blocks // 2
 

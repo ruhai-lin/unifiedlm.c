@@ -167,16 +167,23 @@ def test_kernel():
 
 
 def test_runc():
-    """Greedy text from ./run must match the Python token-by-token reference."""
+    """Greedy text from ./run, dense and exact-sparse execution, must match the Python token-by-token reference
+    (once with about half the cells addressed per token, once with sparse addresses as in trained models)."""
     if not os.path.exists("run"):
         print("skipping test_runc: build ./run with `make run` first")
         return
+    for bias in (0.0, -0.1):   # about 50% and 18% of the cells addressed per token
+        runc_matches_reference(bias)
+
+
+def runc_matches_reference(key_bias):
     torch.manual_seed(0)
     model = UnifiedLM(ModelArgs(dim=32, n_layers=2, hidden_dim=48, vocab_size=512, max_seq_len=64)).eval()
     with torch.no_grad():
         for layer in model.layers:
             layer.val.weight.normal_(std=0.2)
             layer.conv.weight.normal_(std=0.5)
+            layer.key.bias.add_(key_bias)
     enc = Tokenizer("tok512.model")
     prompt = "Once upon a time"
     tokens = enc.encode(prompt, bos=True, eos=False)
@@ -188,9 +195,10 @@ def test_runc():
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "model.bin")
         model_export(model, path)
-        out = subprocess.run(["./run", path, "-z", "tok512.bin", "-t", "0", "-n", str(steps), "-i", prompt],
-                             capture_output=True, text=True, check=True).stdout
-    assert out.strip() == expected.strip(), (out, expected)
+        for mode in ("dense", "sparse"):
+            out = subprocess.run(["./run", path, "-z", "tok512.bin", "-t", "0", "-n", str(steps), "-i", prompt,
+                                  "-e", mode], capture_output=True, text=True, check=True).stdout
+            assert out.strip() == expected.strip(), (mode, key_bias, out, expected)
 
 
 if __name__ == "__main__":
