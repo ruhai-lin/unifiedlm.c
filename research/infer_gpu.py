@@ -438,8 +438,10 @@ def main():
         if args.llama:
             from eval_full import load as load_full
             lm = load_full(args.llama)[0].float()
+        from train import val_windows
+        text = val_windows(max(int(b) for b in args.batches.split(",")), args.steps + 8,
+                           dataset=c.get("dataset", "fineweb"))[0].cuda()   # real text: realistic address supports
         for B in [int(b) for b in args.batches.split(",")]:
-            tok = torch.randint(0, 32000, (B,), device="cuda")
             res = []
             for name, mk in (("unified sparse v2 graph", lambda: FastDecoder(model, B, torch.bfloat16)),
                              ("unified sparse v2", lambda: FastDecoder(model, B, torch.bfloat16, graph=False)),
@@ -448,20 +450,21 @@ def main():
                 if mk is None or (name == "unified dense" and B > 32):
                     continue
                 dec = mk()
-                for _ in range(4):
-                    dec.step(tok)
+                for i in range(4):
+                    dec.step(text[:B, i])
                 torch.cuda.synchronize()
                 t0 = time.time()
-                for _ in range(args.steps):
-                    dec.step(tok)
+                for i in range(args.steps):
+                    dec.step(text[:B, 4 + i])
                 torch.cuda.synchronize()
                 res.append(f"{name} {B * args.steps / (time.time() - t0):,.0f} tok/s")
+                if isinstance(dec, FastDecoder):
+                    res[-1] += f" ({dec.cnt[:, dec.cur].float().mean().item():.0f} cells read per block)"
                 del dec
                 torch.cuda.empty_cache()
             print(f"batch {B}, {args.steps} steps: " + ", ".join(res), flush=True)
         for T in [int(t) for t in args.ctx.split(",") if t]:   # graph decoders at a given context position
             for B in [int(b) for b in args.batches.split(",")]:
-                tok = torch.randint(0, 32000, (B,), device="cuda")
                 res = []
                 for name, mk in (("unified sparse", lambda: FastDecoder(model, B, torch.bfloat16)),
                                  ("llama graph", (lambda: LlamaGraphDecoder(lm, B, T + args.steps + 8, torch.bfloat16, T))
@@ -470,12 +473,12 @@ def main():
                         continue
                     try:
                         dec = mk()
-                        for _ in range(4):
-                            dec.step(tok)
+                        for i in range(4):
+                            dec.step(text[:B, i])
                         torch.cuda.synchronize()
                         t0 = time.time()
-                        for _ in range(args.steps):
-                            dec.step(tok)
+                        for i in range(args.steps):
+                            dec.step(text[:B, 4 + i])
                         torch.cuda.synchronize()
                         res.append(f"{name} {B * args.steps / (time.time() - t0):,.0f} tok/s")
                         del dec
