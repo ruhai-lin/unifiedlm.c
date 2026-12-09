@@ -171,11 +171,51 @@ def _rows_kernel(S_ptr, wmu_ptr, v_ptr, y_ptr, pidx_ptr, pval_ptr, pcnt_ptr, idx
     tl.store(y_ptr + b * D + od, acc.to(y_ptr.dtype.element_ty))
 
 
+@triton.jit
+def _write_rows_kernel(S_ptr, v_ptr, pidx_ptr, pval_ptr, pcnt_ptr, dkw_ptr, M, D, BD: tl.constexpr, BJ: tl.constexpr):
+    """S_a <- lam^dt S_a + r_prev,a v for rows j0..j0+BJ of sequence b's previous support, one d slice"""
+    b, jc, ds = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    j0 = jc * BJ
+    pc = tl.load(pcnt_ptr + b)
+    if j0 >= pc:
+        return
+    od = ds * BD + tl.arange(0, BD)
+    oj = j0 + tl.arange(0, BJ)
+    mj = oj < pc
+    a = tl.load(pidx_ptr + b * M + oj, mask=mj, other=0)
+    rows = S_ptr + (b * M + a[:, None]).to(tl.int64) * D + od[None, :]
+    S = tl.load(rows, mask=mj[:, None], other=0.).to(tl.float32)
+    dk = tl.load(dkw_ptr + b * M + oj, mask=mj, other=0.)
+    rv = tl.load(pval_ptr + b * M + oj, mask=mj, other=0.)
+    v = tl.load(v_ptr + b * D + od).to(tl.float32)
+    tl.store(rows, (dk[:, None] * S + rv[:, None] * v[None, :]).to(S_ptr.dtype.element_ty), mask=mj[:, None])
+
+
+@triton.jit
+def _read_rows_kernel(S_ptr, wmu_ptr, y_ptr, idx_ptr, cnt_ptr, dkr_ptr, coef_ptr, M, D, BD: tl.constexpr,
+                      BJ: tl.constexpr):
+    """y += sum over rows j0..j0+BJ of sequence b's support of coef_a (w_a mu_a + lam^dt S_a), one d slice (fp32 atomics)"""
+    b, jc, ds = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    j0 = jc * BJ
+    cc = tl.load(cnt_ptr + b)
+    if j0 >= cc:
+        return
+    od = ds * BD + tl.arange(0, BD)
+    oj = j0 + tl.arange(0, BJ)
+    mj = oj < cc
+    a = tl.load(idx_ptr + b * M + oj, mask=mj, other=0)
+    S = tl.load(S_ptr + (b * M + a[:, None]).to(tl.int64) * D + od[None, :], mask=mj[:, None], other=0.).to(tl.float32)
+    mu = tl.load(wmu_ptr + a[:, None].to(tl.int64) * D + od[None, :], mask=mj[:, None], other=0.).to(tl.float32)
+    dk = tl.load(dkr_ptr + b * M + oj, mask=mj, other=0.)
+    cf = tl.load(coef_ptr + b * M + oj, mask=mj, other=0.)
+    tl.atomic_add(y_ptr + b * D + od, tl.sum(cf[:, None] * (mu + dk[:, None] * S), axis=0))
+
+
 class FastDecoder:
     """UnifiedLM exact sparse decoding (v2): compact support lists, one scalar and one row kernel per block, no host
     synchronisation, so a whole step can be captured in a CUDA graph (graph=True)."""
 
-    def __init__(self, model, batch, dtype=torch.bfloat16, state_dtype=torch.float32, graph=True):
+    def __init__(self, model, batch, dtype=torch.bfloat16, state_dtype=torch.float32, graph=True, split=True):
         self.ref = UnifiedDecoder(model, 1, "sparse", dtype)   # reuse its weight preparation
         self.blk, self.E, self.fnorm = self.ref.blk, self.ref.E, self.ref.fnorm
         p = model.params
@@ -194,6 +234,8 @@ class FastDecoder:
         self.dkr = torch.zeros(B, M, device=dev, dtype=torch.float32)
         self.coef = torch.zeros(B, M, device=dev, dtype=torch.float32)
         self.y = torch.zeros(B, d, device=dev, dtype=dtype)
+        self.y32 = torch.zeros(B, d, device=dev, dtype=torch.float32)
+        self.split = split
         self.t = torch.zeros(1, device=dev, dtype=torch.int32)
         self.cur = 0                                                          # which slot of idx/val/cnt is current
         self.tokens = torch.zeros(B, device=dev, dtype=torch.long)
@@ -218,10 +260,18 @@ class FastDecoder:
             _scalar_kernel[(B,)](self.idx[li, pv], self.val[li, pv], self.cnt[li, pv], self.idx[li, cu],
                                  self.val[li, cu], self.cnt[li, cu], self.n[li], self.tau[li], bk["w"], self.t,
                                  self.dkw, self.dkr, self.coef, self.logl[li], M, BJ=256, num_warps=4)
-            _rows_kernel[(B, d // 64)](self.S[li], bk["wmu"], v, self.y, self.idx[li, pv], self.val[li, pv],
-                                       self.cnt[li, pv], self.idx[li, cu], self.cnt[li, cu], self.dkw, self.dkr,
-                                       self.coef, M, d, BD=64, BJ=32)
-            x = x + self.y
+            if self.split:   # many small programs: write rows, then read rows with fp32 atomics into y
+                self.y32.zero_()
+                _write_rows_kernel[(B, M // 16, d // 128)](self.S[li], v, self.idx[li, pv], self.val[li, pv],
+                                                           self.cnt[li, pv], self.dkw, M, d, BD=128, BJ=16)
+                _read_rows_kernel[(B, M // 16, d // 128)](self.S[li], bk["wmu"], self.y32, self.idx[li, cu],
+                                                          self.cnt[li, cu], self.dkr, self.coef, M, d, BD=128, BJ=16)
+                x = x + self.y32.to(self.dtype)
+            else:
+                _rows_kernel[(B, d // 64)](self.S[li], bk["wmu"], v, self.y, self.idx[li, pv], self.val[li, pv],
+                                           self.cnt[li, pv], self.idx[li, cu], self.cnt[li, cu], self.dkw, self.dkr,
+                                           self.coef, M, d, BD=64, BJ=32)
+                x = x + self.y
         self.t += 1
         return rmsnorm(x, self.fnorm) @ self.E.t()
 
