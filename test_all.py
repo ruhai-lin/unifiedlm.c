@@ -156,21 +156,23 @@ def kernel_vs_reference(dim=64, n_layers=2, hidden_dim=140, T=200, B=2, dtype=to
 
 def test_kernel():
     """The training kernel against the float64 reference: loss and every parameter gradient, with the fast read
-    in chunked and in quadratic form. bf16 matmul operands inside, hence the 1e-2 relative tolerance."""
+    in chunked and in quadratic form, address and memory fused or not. bf16 matmul operands inside, hence the
+    1e-2 relative tolerance."""
     if not torch.cuda.is_available():
         print("skipping test_kernel: needs CUDA")
         return
     import kernel
     torch.backends.cuda.matmul.allow_tf32 = False
-    saved = kernel.FAST_READ
+    saved = kernel.FAST_READ, kernel.FUSED
     try:
-        for form in ("chunked", "quadratic"):
-            kernel.FAST_READ = form
-            rel = kernel_vs_reference()
-            worst = max(rel.values())
-            assert worst < 1e-2, (form, rel)
+        for fused in (True, False):
+            for form in ("chunked", "quadratic"):
+                kernel.FAST_READ, kernel.FUSED = form, fused
+                rel = kernel_vs_reference()
+                worst = max(rel.values())
+                assert worst < 1e-2, (form, fused, rel)
     finally:
-        kernel.FAST_READ = saved
+        kernel.FAST_READ, kernel.FUSED = saved
 
 
 def test_runc():

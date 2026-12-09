@@ -28,6 +28,7 @@ import triton.language as tl
 
 CHUNK = 64
 FAST_READ = os.environ.get("UNIFIEDLM_FAST_READ", "auto")
+FUSED = os.environ.get("UNIFIEDLM_FUSED", "1") == "1"   # model.py: fused address + memory (fused_address_memory)
 
 
 @triton.autotune(configs=[triton.Config({"BK": bk, "BV": bv}, num_warps=nw, num_stages=ns)
@@ -338,3 +339,197 @@ class UnifiedMemory(torch.autograd.Function):
 def unified_memory(r, v, g, w):
     """r: (B,T,M) read addresses, v: (B,T,D) values, g: scalar log decay, w: (M,) prior mass."""
     return UnifiedMemory.apply(r, v, g, w)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Fused address + memory: from the key scores s = K u + b to (q, fast) without materialising r, c or q in fp32.
+#
+#   Z_t = eps + sum_i relu(s_ti)^2,  r = relu(s)^2 / Z,  k_t = r_{t-1},  n_t = lam n_{t-1} + k_t,  c = w + n,  q = r / c
+#
+# Forward keeps only s (the GEMM output, bf16 under autocast), Z (B,T), n at chunk starts (B,NT,M) and the bf16
+# q, k the products need; the backward recomputes r, k, n, c, q per chunk. Mathematically the same as
+# unified_memory(code(u), ...); see test_all.test_fused_address.
+
+@triton.jit
+def _rowsum_kernel(s_ptr, z_ptr, eps_ptr, M, BM: tl.constexpr):
+    """Z[row] = eps + sum_i relu(s[row, i])^2 in fp32"""
+    row = tl.program_id(0)
+    acc = tl.zeros([BM], dtype=tl.float32)
+    for m0 in range(0, M, BM):
+        o = m0 + tl.arange(0, BM)
+        s = tl.load(s_ptr + row.to(tl.int64) * M + o, mask=o < M, other=0.).to(tl.float32)
+        a = tl.maximum(s, 0.)
+        acc += a * a
+    tl.store(z_ptr + row, tl.sum(acc, axis=0) + tl.load(eps_ptr).to(tl.float32))
+
+
+@triton.jit
+def _fwd_fused_kernel(s_ptr, z_ptr, w_ptr, g_ptr, qw_ptr, q16_ptr, k16_ptr, nck_ptr, T, M, NT,
+                      C: tl.constexpr, BM: tl.constexpr):
+    """r = relu(s)^2 / Z, k = shift(r), n = decayed cumsum of k, q = r / (w + n); writes q w (the static read's
+    weights, in s's dtype), bf16 q and k for the fast read, and the n carried into every chunk (for the backward's
+    recomputation)."""
+    i_m, i_b = tl.program_id(0), tl.program_id(1)
+    lam = tl.exp(tl.load(g_ptr).to(tl.float32))
+    o_c = tl.arange(0, C)
+    o_m = i_m * BM + tl.arange(0, BM)
+    m_m = o_m < M
+    w = tl.load(w_ptr + o_m, mask=m_m, other=1.)
+    decay = tl.full([C, BM], 1.0, tl.float32) * lam
+    carry = tl.zeros([BM], dtype=tl.float32)
+    for n in range(NT):
+        tl.store(nck_ptr + (i_b * NT + n) * M + o_m, carry, mask=m_m)
+        t = n * C + o_c
+        mt = t < T
+        m = mt[:, None] & m_m[None, :]
+        off = (i_b * T + t[:, None]).to(tl.int64) * M + o_m[None, :]
+        s = tl.load(s_ptr + off, mask=m, other=0.).to(tl.float32)
+        z = tl.load(z_ptr + i_b * T + t, mask=mt, other=1.)
+        a = tl.maximum(s, 0.)
+        r = a * a / z[:, None]
+        sp = tl.load(s_ptr + off - M, mask=m & (t > 0)[:, None], other=0.).to(tl.float32)
+        zp = tl.load(z_ptr + i_b * T + t - 1, mask=mt & (t > 0), other=1.)
+        ap = tl.maximum(sp, 0.)
+        k = ap * ap / zp[:, None]
+        x = tl.where(o_c[:, None] == 0, k + lam * carry[None, :], k)
+        _, n_t = tl.associative_scan((decay, x), 0, _decay_combine)
+        q = r / (w[None, :] + n_t)
+        tl.store(qw_ptr + off, (q * w[None, :]).to(qw_ptr.dtype.element_ty), mask=m)
+        tl.store(q16_ptr + off, q.to(tl.bfloat16), mask=m)
+        tl.store(k16_ptr + off, k.to(tl.bfloat16), mask=m)
+        L = tl.minimum(C, T - n * C)
+        carry = tl.sum(tl.where((o_c == L - 1)[:, None], n_t, 0.), axis=0)
+
+
+@triton.jit
+def _bwd_fused_kernel(s_ptr, z_ptr, nck_ptr, w_ptr, g_ptr, dqf_ptr, dqo_ptr, dkf_ptr, drd_ptr, dkt_ptr, dg_ptr, dw_ptr,
+                      T, M, NT, HAS_DQO: tl.constexpr, C: tl.constexpr, BM: tl.constexpr):
+    """Chunks in reverse; each recomputes r, k, n, c, q from s, Z and its carried n, then
+    dq = dq_fast (+ w d(qw), the static read), dr_direct = dq / c, dc = -dq q / c, dkc = reverse decayed cumsum of
+    dc, dkt = dk_fast + dkc (the gradient of k_t = r_{t-1}), and the scalar d/dg and per-slot d/dw (incl. q d(qw))."""
+    i_m, i_b = tl.program_id(0), tl.program_id(1)
+    lam = tl.exp(tl.load(g_ptr).to(tl.float32))
+    o_c = tl.arange(0, C)
+    o_m = i_m * BM + tl.arange(0, BM)
+    m_m = o_m < M
+    w = tl.load(w_ptr + o_m, mask=m_m, other=1.)
+    decay = tl.full([C, BM], 1.0, tl.float32) * lam
+    carry = tl.zeros([BM], dtype=tl.float32)
+    dg = tl.zeros([BM], dtype=tl.float32)
+    dw = tl.zeros([BM], dtype=tl.float32)
+    for jj in range(NT):
+        j = NT - 1 - jj
+        t = j * C + o_c
+        mt = t < T
+        m = mt[:, None] & m_m[None, :]
+        off = (i_b * T + t[:, None]).to(tl.int64) * M + o_m[None, :]
+        s = tl.load(s_ptr + off, mask=m, other=0.).to(tl.float32)
+        z = tl.load(z_ptr + i_b * T + t, mask=mt, other=1.)
+        a = tl.maximum(s, 0.)
+        r = a * a / z[:, None]
+        sp = tl.load(s_ptr + off - M, mask=m & (t > 0)[:, None], other=0.).to(tl.float32)
+        zp = tl.load(z_ptr + i_b * T + t - 1, mask=mt & (t > 0), other=1.)
+        ap = tl.maximum(sp, 0.)
+        k = ap * ap / zp[:, None]
+        n0 = tl.load(nck_ptr + (i_b * NT + j) * M + o_m, mask=m_m, other=0.)
+        x = tl.where(o_c[:, None] == 0, k + lam * n0[None, :], k)
+        _, n_t = tl.associative_scan((decay, x), 0, _decay_combine)
+        c = w[None, :] + n_t
+        q = r / c
+        dqf = tl.load(dqf_ptr + off, mask=m, other=0.)
+        dq = dqf
+        if HAS_DQO:
+            dqw = tl.load(dqo_ptr + off, mask=m, other=0.).to(tl.float32)
+            dq += dqw * w[None, :]
+            dw += tl.sum(tl.where(m, q * dqw, 0.), axis=0)
+        dkf = tl.load(dkf_ptr + off, mask=m, other=0.)
+        dc = tl.where(m, -dq * q / c, 0.)
+        L = tl.minimum(C, T - j * C)
+        xr = tl.where(o_c[:, None] == L - 1, dc + lam * carry[None, :], dc)
+        _, dkc = tl.associative_scan((decay, xr), 0, _decay_combine, reverse=True)
+        tl.store(drd_ptr + off, dq / c, mask=m)
+        tl.store(dkt_ptr + off, dkf + dkc, mask=m)
+        tpos = t.to(tl.float32)[:, None]
+        dg += tl.sum(tl.where(m, tpos * (q * dqf - k * dkf + dc * (c - w[None, :]) - k * dkc), 0.), axis=0)
+        dw += tl.sum(tl.where(m, dc, 0.), axis=0)
+        carry = tl.sum(tl.where((o_c == 0)[:, None], dkc, 0.), axis=0)
+    tl.atomic_add(dg_ptr, tl.sum(dg, axis=0))
+    tl.atomic_add(dw_ptr + o_m, dw, mask=m_m)
+
+
+@triton.jit
+def _ds_kernel(s_ptr, z_ptr, drd_ptr, dkt_ptr, ds_ptr, dz_ptr, T, M, BM: tl.constexpr):
+    """one row (b, t): dr = dr_direct_t + dkt_{t+1}, rowdot = sum_i dr_i r_i,
+    ds = 2 relu(s) (dr - rowdot) / Z, dZ = -rowdot / Z"""
+    row = tl.program_id(0)
+    t = row % T
+    o = tl.arange(0, BM)
+    mm = o < M
+    base = row.to(tl.int64) * M
+    z = tl.load(z_ptr + row)
+    s = tl.load(s_ptr + base + o, mask=mm, other=0.).to(tl.float32)
+    a = tl.maximum(s, 0.)
+    dr = tl.load(drd_ptr + base + o, mask=mm, other=0.) + tl.load(dkt_ptr + base + M + o, mask=mm & (t + 1 < T), other=0.)
+    rowdot = tl.sum(dr * a * a, axis=0) / z
+    tl.store(ds_ptr + base + o, (2. * a * (dr - rowdot) / z).to(ds_ptr.dtype.element_ty), mask=mm)
+    tl.store(dz_ptr + row, -rowdot / z)
+
+
+class FusedAddressMemory(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, s, v, g, w, eps):
+        B, T, M = s.shape
+        s = s.contiguous()
+        g1, e1 = g.float().reshape(1), eps.float().reshape(1)
+        w32 = w.float().contiguous()
+        NT = triton.cdiv(T, CHUNK)
+        z = torch.empty(B, T, device=s.device, dtype=torch.float32)
+        _rowsum_kernel[(B * T,)](s, z, e1, M, BM=1024)
+        qw = torch.empty(B, T, M, device=s.device, dtype=s.dtype)        # bf16 under autocast, fp32 in fp32 eval
+        q16 = torch.empty(B, T, M, device=s.device, dtype=torch.bfloat16)
+        k16 = torch.empty_like(q16)
+        nck = torch.empty(B, NT, M, device=s.device, dtype=torch.float32)
+        _fwd_fused_kernel[(triton.cdiv(M, 64), B)](s, z, w32, g1, qw, q16, k16, nck, T, M, NT, C=CHUNK, BM=64)
+        v16 = v.to(torch.bfloat16).contiguous()
+        if _quadratic(T, M, v.size(-1)):
+            P = _scores(q16, k16, g1)
+            fast = _apply(P, v16, False, v.dtype)
+        else:
+            P = None
+            fast = _la(q16, k16, v16, g1, out_dtype=v.dtype)
+        ctx.save_for_backward(s, z, nck, v16, g1, w32, q16, k16, P)
+        return qw, fast
+
+    @staticmethod
+    def backward(ctx, dq_out, dfast):
+        s, z, nck, v16, g1, w32, q16, k16, P = ctx.saved_tensors
+        B, T, M = s.shape
+        NT = triton.cdiv(T, CHUNK)
+        do16 = dfast.to(torch.bfloat16).contiguous()
+        if P is not None:
+            dP = _scores(do16, v16, g1)
+            dqf = _apply(dP, k16, False, torch.float32)
+            dkf = _apply(dP, q16, True, torch.float32)
+            dv = _apply(P, do16, True, dfast.dtype)
+        else:
+            dqf = _la(do16, v16, k16, g1, out_dtype=torch.float32)
+            dkf = _la(v16, do16, q16, g1, reverse=True, out_dtype=torch.float32)
+            dv = _la(k16, q16, do16, g1, reverse=True, out_dtype=dfast.dtype)
+        drd, dkt = torch.empty_like(dqf), torch.empty_like(dqf)
+        dg = torch.zeros(1, device=s.device, dtype=torch.float32)
+        dw = torch.zeros(M, device=s.device, dtype=torch.float32)
+        dqo = dq_out.contiguous() if dq_out is not None else dqf
+        _bwd_fused_kernel[(triton.cdiv(M, 32), B)](s, z, nck, w32, g1, dqf, dqo, dkf, drd, dkt, dg, dw, T, M, NT,
+                                                    HAS_DQO=dq_out is not None, C=CHUNK, BM=32)
+        ds = torch.empty_like(s)
+        dz = torch.empty(B, T, device=s.device, dtype=torch.float32)
+        _ds_kernel[(B * T,)](s, z, drd, dkt, ds, dz, T, M, BM=triton.next_power_of_2(M),
+                             num_warps=8 if M > 2048 else 4)
+        return ds, dv, dg.reshape(()), dw, dz.sum().reshape(())
+
+
+def fused_address_memory(s, v, g, w, eps):
+    """s: (B,T,M) key scores K u + b, v: (B,T,D) values, g: scalar log decay, w: (M,) prior mass, eps: null-slot
+    mass. Returns (q w, fast): the static read is (q w) @ mu^T, q w in the dtype of s."""
+    return FusedAddressMemory.apply(s, v, g, w, eps)

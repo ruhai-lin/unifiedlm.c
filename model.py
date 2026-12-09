@@ -7,7 +7,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kernel import CHUNK, unified_memory
+import kernel
+from kernel import CHUNK, fused_address_memory, unified_memory
 
 
 @dataclass
@@ -77,10 +78,15 @@ class UnifiedBlock(nn.Module):
     def forward(self, x):
         h = self.norm(x)
         u = self.conv(h.transpose(1, 2))[..., : h.size(1)].transpose(1, 2)
-        r = self.code(u)                                   # (B,T,m) read address
         v = self.val(h)
-        # fast read (Triton): q = r / c and sum_{s<=t} lam^(t-s) (q_t . r_{s-1}) v_s, see kernel.py
         w = self._w()
+        if kernel.FUSED:
+            # address normalisation, evidence statistics and fast read in one autograd node (kernel.py): only the
+            # key scores s and bf16 q w, q, k stay in memory
+            qw, fast = fused_address_memory(self.key(u), v, -self.log_rate.exp(), w, self.log_eps.clamp(-10, 10).exp())
+            return x + self.dropout(self.mu(qw) + fast.type_as(x))
+        r = self.code(u)                                   # (B,T,m) read address
+        # fast read (Triton): q = r / c and sum_{s<=t} lam^(t-s) (q_t . r_{s-1}) v_s, see kernel.py
         q, fast = unified_memory(r, v, -self.log_rate.exp(), w)
         return x + self.dropout(self.mu((q * w).type_as(x)) + fast.type_as(x))
 

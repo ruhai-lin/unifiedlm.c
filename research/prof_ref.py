@@ -112,11 +112,12 @@ def main():
 
     # the whole model, compiled, one optimizer step (fast read in quadratic form, then chunked)
     mkU = lambda: UnifiedLM(ModelArgs(dim=d, n_layers=args.L, hidden_dim=M, vocab_size=V, max_seq_len=T))  # noqa: E731
-    for name, mk in (("UnifiedLM quadratic", mkU), ("UnifiedLM chunked", mkU),
+    for name, mk in (("UnifiedLM fused quadratic", mkU), ("UnifiedLM quadratic", mkU), ("UnifiedLM chunked", mkU),
                      ("llama2.c 8 layers", lambda: Transformer(LArgs(dim=d, n_layers=8, n_heads=d // 64,
                                                                      n_kv_heads=d // 64, vocab_size=V, multiple_of=32,
                                                                      max_seq_len=T)))):
         kernel.FAST_READ = "chunked" if "chunked" in name else "quadratic"
+        kernel.FUSED = "fused" in name
         m = mk().to(dev)
         opt = torch.optim.AdamW(m.parameters(), lr=1e-4, fused=True)
         f = torch.compile(m)
