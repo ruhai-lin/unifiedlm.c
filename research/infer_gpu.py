@@ -92,6 +92,173 @@ class UnifiedDecoder:
         return rmsnorm(x, self.fnorm) @ self.E.t()
 
 
+import triton  # noqa: E402
+import triton.language as tl  # noqa: E402
+
+
+@triton.jit
+def _compact_kernel(r_ptr, idx_ptr, val_ptr, cnt_ptr, M, BM: tl.constexpr):
+    """row b: the cells with r > 0, in order, and their count (exact support, no top-A truncation)"""
+    b = tl.program_id(0)
+    o = tl.arange(0, BM)
+    r = tl.load(r_ptr + b * M + o, mask=o < M, other=0.)
+    act = r > 0
+    pos = tl.cumsum(act.to(tl.int32), axis=0) - 1
+    tl.store(idx_ptr + b * M + pos, o, mask=act)
+    tl.store(val_ptr + b * M + pos, r, mask=act)
+    tl.store(cnt_ptr + b, tl.sum(act.to(tl.int32), axis=0))
+
+
+@triton.jit
+def _scalar_kernel(pidx_ptr, pval_ptr, pcnt_ptr, idx_ptr, val_ptr, cnt_ptr, n_ptr, tau_ptr, w_ptr, t_ptr,
+                   dkw_ptr, dkr_ptr, coef_ptr, logl, M, BJ: tl.constexpr):
+    """sequence b: the write's decays and n, tau updates for the previous support (cells distinct, so in parallel),
+    then the read's decays and coefficients r_a / (w_a + lam^dt n_a) for the current support"""
+    b = tl.program_id(0)
+    t = tl.load(t_ptr)
+    oj = tl.arange(0, BJ)
+    pc = tl.load(pcnt_ptr + b)
+    for j0 in range(0, pc, BJ):
+        mj = j0 + oj < pc
+        a = tl.load(pidx_ptr + b * M + j0 + oj, mask=mj, other=0)
+        ta = tl.load(tau_ptr + b * M + a, mask=mj, other=-1)
+        dk = tl.where(ta >= 0, tl.exp(logl * (t - ta).to(tl.float32)), 0.)
+        tl.store(dkw_ptr + b * M + j0 + oj, dk, mask=mj)
+        nn = tl.load(n_ptr + b * M + a, mask=mj, other=0.)
+        tl.store(n_ptr + b * M + a, dk * nn + tl.load(pval_ptr + b * M + j0 + oj, mask=mj, other=0.), mask=mj)
+        tl.store(tau_ptr + b * M + a, t, mask=mj)
+    tl.debug_barrier()
+    cc = tl.load(cnt_ptr + b)
+    for j0 in range(0, cc, BJ):
+        mj = j0 + oj < cc
+        a = tl.load(idx_ptr + b * M + j0 + oj, mask=mj, other=0)
+        ta = tl.load(tau_ptr + b * M + a, mask=mj, other=-1)
+        dk = tl.where(ta >= 0, tl.exp(logl * (t - ta).to(tl.float32)), 0.)
+        tl.store(dkr_ptr + b * M + j0 + oj, dk, mask=mj)
+        den = tl.load(w_ptr + a, mask=mj, other=1.) + dk * tl.load(n_ptr + b * M + a, mask=mj, other=0.)
+        tl.store(coef_ptr + b * M + j0 + oj, tl.load(val_ptr + b * M + j0 + oj, mask=mj, other=0.) / den, mask=mj)
+
+
+@triton.jit
+def _rows_kernel(S_ptr, wmu_ptr, v_ptr, y_ptr, pidx_ptr, pval_ptr, pcnt_ptr, idx_ptr, cnt_ptr, dkw_ptr, dkr_ptr,
+                 coef_ptr, M, D, BD: tl.constexpr, BJ: tl.constexpr):
+    """sequence b, a slice of d: S_a <- lam^dt S_a + r_prev,a v for the previous support (BJ rows at a time), then
+    y = sum_a coef_a (w_a mu_a + lam^dt S_a) over the current support"""
+    b, ds = tl.program_id(0), tl.program_id(1)
+    od = ds * BD + tl.arange(0, BD)
+    oj = tl.arange(0, BJ)
+    v = tl.load(v_ptr + b * D + od).to(tl.float32)
+    pc = tl.load(pcnt_ptr + b)
+    for j0 in range(0, pc, BJ):
+        mj = j0 + oj < pc
+        a = tl.load(pidx_ptr + b * M + j0 + oj, mask=mj, other=0)
+        rows = S_ptr + (b * M + a[:, None]).to(tl.int64) * D + od[None, :]
+        S = tl.load(rows, mask=mj[:, None], other=0.).to(tl.float32)
+        dk = tl.load(dkw_ptr + b * M + j0 + oj, mask=mj, other=0.)
+        rv = tl.load(pval_ptr + b * M + j0 + oj, mask=mj, other=0.)
+        tl.store(rows, (dk[:, None] * S + rv[:, None] * v[None, :]).to(S_ptr.dtype.element_ty), mask=mj[:, None])
+    tl.debug_barrier()
+    acc = tl.zeros([BD], dtype=tl.float32)
+    cc = tl.load(cnt_ptr + b)
+    for j0 in range(0, cc, BJ):
+        mj = j0 + oj < cc
+        a = tl.load(idx_ptr + b * M + j0 + oj, mask=mj, other=0)
+        S = tl.load(S_ptr + (b * M + a[:, None]).to(tl.int64) * D + od[None, :], mask=mj[:, None], other=0.).to(tl.float32)
+        mu = tl.load(wmu_ptr + a[:, None].to(tl.int64) * D + od[None, :], mask=mj[:, None], other=0.).to(tl.float32)
+        dk = tl.load(dkr_ptr + b * M + j0 + oj, mask=mj, other=0.)
+        cf = tl.load(coef_ptr + b * M + j0 + oj, mask=mj, other=0.)
+        acc += tl.sum(cf[:, None] * (mu + dk[:, None] * S), axis=0)
+    tl.store(y_ptr + b * D + od, acc.to(y_ptr.dtype.element_ty))
+
+
+class FastDecoder:
+    """UnifiedLM exact sparse decoding (v2): compact support lists, one scalar and one row kernel per block, no host
+    synchronisation, so a whole step can be captured in a CUDA graph (graph=True)."""
+
+    def __init__(self, model, batch, dtype=torch.bfloat16, state_dtype=torch.float32, graph=True):
+        self.ref = UnifiedDecoder(model, 1, "sparse", dtype)   # reuse its weight preparation
+        self.blk, self.E, self.fnorm = self.ref.blk, self.ref.E, self.ref.fnorm
+        p = model.params
+        self.B, self.d, self.M, self.L, self.dtype = batch, p.dim, p.hidden_dim, p.n_layers, dtype
+        dev = self.E.device
+        B, M, d, L = batch, self.M, self.d, self.L
+        kw = model.layers[0].conv.kernel_size[0] - 1
+        self.buf = torch.zeros(L, B, d, kw, device=dev, dtype=dtype)
+        self.S = torch.zeros(L, B, M, d, device=dev, dtype=state_dtype)
+        self.n = torch.zeros(L, B, M, device=dev, dtype=torch.float32)
+        self.tau = torch.full((L, B, M), -1, device=dev, dtype=torch.int32)
+        self.idx = torch.zeros(L, 2, B, M, device=dev, dtype=torch.int32)    # [prev, cur] support lists
+        self.val = torch.zeros(L, 2, B, M, device=dev, dtype=torch.float32)
+        self.cnt = torch.zeros(L, 2, B, device=dev, dtype=torch.int32)
+        self.dkw = torch.zeros(B, M, device=dev, dtype=torch.float32)
+        self.dkr = torch.zeros(B, M, device=dev, dtype=torch.float32)
+        self.coef = torch.zeros(B, M, device=dev, dtype=torch.float32)
+        self.y = torch.zeros(B, d, device=dev, dtype=dtype)
+        self.t = torch.zeros(1, device=dev, dtype=torch.int32)
+        self.cur = 0                                                          # which slot of idx/val/cnt is current
+        self.tokens = torch.zeros(B, device=dev, dtype=torch.long)
+        self.graph, self.g, self.logits = graph, None, None
+        self.BM = triton.next_power_of_2(M)
+        self.logl = [torch.log(bk["lam"]).item() for bk in self.blk]   # host floats: no sync inside the graph
+
+    def _step(self):
+        x = self.E[self.tokens]
+        B, M, d = self.B, self.M, self.d
+        for li, bk in enumerate(self.blk):
+            h = rmsnorm(x, bk["norm"])
+            win = torch.cat([self.buf[li], h[:, :, None]], dim=-1)
+            u = (win * bk["conv"]).sum(-1)
+            self.buf[li].copy_(win[:, :, 1:])
+            a = torch.relu(u @ bk["K"].t() + bk["b"]).float().square()
+            r = a / (bk["eps"] + a.sum(-1, keepdim=True))
+            v = h @ bk["Wv"].t()
+            pv, cu = 1 - self.cur, self.cur
+            _compact_kernel[(B,)](r, self.idx[li, cu], self.val[li, cu], self.cnt[li, cu], M, BM=self.BM,
+                                  num_warps=8)
+            _scalar_kernel[(B,)](self.idx[li, pv], self.val[li, pv], self.cnt[li, pv], self.idx[li, cu],
+                                 self.val[li, cu], self.cnt[li, cu], self.n[li], self.tau[li], bk["w"], self.t,
+                                 self.dkw, self.dkr, self.coef, self.logl[li], M, BJ=256, num_warps=4)
+            _rows_kernel[(B, d // 64)](self.S[li], bk["wmu"], v, self.y, self.idx[li, pv], self.val[li, pv],
+                                       self.cnt[li, pv], self.idx[li, cu], self.cnt[li, cu], self.dkw, self.dkr,
+                                       self.coef, M, d, BD=64, BJ=32)
+            x = x + self.y
+        self.t += 1
+        return rmsnorm(x, self.fnorm) @ self.E.t()
+
+    @torch.no_grad()
+    def step(self, tokens):
+        self.tokens.copy_(tokens)
+        if not self.graph:
+            out = self._step()
+            self.cur = 1 - self.cur
+            return out
+        if self.g is None:   # warm up (compiles the kernels), then capture one graph per parity of `cur`
+            for _ in range(2):
+                self._step()
+                self.cur = 1 - self.cur
+            self.g = []
+            for _ in range(2):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    out = self._step()
+                self.g.append((g, out))
+                self.cur = 1 - self.cur
+            self.reset()
+        g, out = self.g[self.cur]
+        g.replay()
+        self.cur = 1 - self.cur
+        return out
+
+    def reset(self):
+        self.S.zero_()
+        self.n.zero_()
+        self.tau.fill_(-1)
+        self.cnt.zero_()
+        self.buf.zero_()
+        self.t.zero_()
+        self.cur = 0
+
+
 class LlamaDecoder:
     def __init__(self, model, batch, max_len, dtype=torch.float32):
         self.m, self.B, self.dtype = model, batch, dtype
@@ -143,10 +310,14 @@ def main():
         rows, _ = val_windows(4, 128, dataset=c.get("dataset", "fineweb"))
         x = rows[:, :-1].cuda()
         ref = model.forward_recurrent(x)   # the dense FP32 recurrence (what run.c computes)
-        for mode in ("dense", "sparse"):
-            dec = UnifiedDecoder(model, x.size(0), mode)
-            out = torch.stack([dec.step(x[:, t]) for t in range(x.size(1))], 1)
-            print(f"{mode} decode vs forward_recurrent: max |dlogit| {(out - ref).abs().max().item():.2e}, "
+        decs = (("dense v1", lambda: UnifiedDecoder(model, x.size(0), "dense")),
+                ("sparse v1", lambda: UnifiedDecoder(model, x.size(0), "sparse")),
+                ("sparse v2", lambda: FastDecoder(model, x.size(0), torch.float32, torch.float32, graph=False)),
+                ("sparse v2 graph", lambda: FastDecoder(model, x.size(0), torch.float32, torch.float32, graph=True)))
+        for name, mk in decs:
+            dec = mk()
+            out = torch.stack([dec.step(x[:, t]).clone() for t in range(x.size(1))], 1)
+            print(f"{name} decode vs forward_recurrent: max |dlogit| {(out - ref).abs().max().item():.2e}, "
                   f"relative {((out - ref).norm() / ref.norm()).item():.2e}")
     if args.bench:
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -157,8 +328,9 @@ def main():
         for B in [int(b) for b in args.batches.split(",")]:
             tok = torch.randint(0, 32000, (B,), device="cuda")
             res = []
-            for name, mk in (("unified sparse", lambda: UnifiedDecoder(model, B, "sparse", torch.bfloat16)),
-                             ("unified dense", lambda: UnifiedDecoder(model, B, "dense", torch.bfloat16)),
+            for name, mk in (("unified sparse v2 graph", lambda: FastDecoder(model, B, torch.bfloat16)),
+                             ("unified sparse v2", lambda: FastDecoder(model, B, torch.bfloat16, graph=False)),
+                             ("unified dense v1", lambda: UnifiedDecoder(model, B, "dense", torch.bfloat16)),
                              ("llama kv-cache", (lambda: LlamaDecoder(lm, B, args.steps + 8, torch.bfloat16)) if lm else None)):
                 if mk is None or (name == "unified dense" and B > 32):
                     continue
