@@ -1,0 +1,53 @@
+# UnifiedLM-40M：参考模型研究日志
+
+目标：在 TinyStories 上把一个约 40M 的 UnifiedLM 做到能打过 llama2.c 的 stories42M，包括语言建模、训练效率和推理效率；先把这个模型做到极致，再扩大规模和设计 LPU。日志按时间追加，每条都给出可复现的命令和数字。
+
+## 参考架构
+
+数学定义沿用冻结的 UnifiedLM（`model.py`）：ReLU² 地址（带空槽质量的归一化）、逐 cell 先验质量 w、逐 block 共享遗忘率 λ、原后验公式。
+
+| 超参数 | 值 |
+|---|---:|
+| 隐藏维度 d（= key 维 = value 维） | 512 |
+| 每 block 记忆格子数 M | 2048 |
+| block 数 L | 10 |
+| 地址前的因果深度卷积宽度 | 4 |
+| 权重共享（embedding = LM head） | 是 |
+| 默认上下文 | 1024 |
+| 参数（32K 词表） | 40,044,062（主干 23,660,062） |
+
+训练配方只为可复现而固定，不属于架构定义：λ 初始遗忘时长 128，每格先验初值 4，AdamW (0.9, 0.95)，权重衰减 0.1（μ 不衰减），梯度裁剪 1.0，BF16，每步 131,072 token，WSD（线性预热、恒定、最后 20% 线性降到 0）。
+
+## 对手：llama2.c 的官方模型
+
+数据、分词和验证方式与 llama2.c 完全相同：Llama 2 的 32K 分词，每篇故事前加 BOS，50 个 shard 共 1.025B token，shard 0（2,066 万 token）是验证集，训练时随机取对齐到 1024 的片段。
+
+统一评测 `research/eval_full.py`：验证 shard 上 llama2.c 的 val loader 能产生的全部片段（1024 token，不重叠），FP32 不开 TF32。官方报告的是 100 个随机 batch 的均值，这里是全部片段的均值。
+
+| 模型 | 参数 | 上下文 | 统一评测 val loss | README |
+|---|---:|---:|---:|---:|
+| stories15M | 15.19M | 256 | 1.0710 | 1.072 |
+| stories42M | 41.69M（主干 25.31M） | 1024 | 0.8475 | 0.847 |
+| stories110M | 109.53M | 1024 | 0.7608 | 0.760 |
+
+stories42M 的训练预算（从 checkpoint 的 config 读出）：每步 131,072 token，lr 5e-4、余弦衰减到 20 万步，最佳点在 164,000 步，约 21.5B token，相当于把 TinyStories 看了约 21 遍。
+
+## 日志
+
+### 2026-12-09
+
+**训练吞吐（RTX 3090 Ti，BF16，torch.compile，T=1024）。** 参考模型 91K tok/s（micro-batch 16，峰值 10.7 GiB）；llama2.c 形状的 Llama-42M 199K tok/s（micro-batch 32）。按 FLOP 算，参考模型每 token 约 420 MFLOP，Llama-42M 约 275 MFLOP；差距的大头在快速记忆：分块形式里块间状态的读和写每 token 各需 M·d 次乘加，与块长无关，和静态读取一样贵。
+
+**训练时的稀疏结构**（`research/sparsity.py`，100M token 时的 checkpoint，8 个验证窗口）。地址密度 8.8%（每 token 平均 180 个 cell）；稠密分数 q·k 里只有 1.3% 是非零乘积；但 16 token × 64 cell 的块没有一个全零，64 个 token 内用到的 cell 占 70% 到 98%。所以训练时没有可让张量核跳过的块结构，稀疏 kernel 难以胜过稠密 GEMM。
+
+**快速记忆的二次形式**（`research/quad_memory.py`）。fast = ((q kᵀ) ∘ D) v，D 是衰减掩码；对每 block 一个 λ 是精确的。二次形式每 token 约 T(M+d)/2 次乘加（跳过对角线以上的块），分块形式约 4Md + C(M+d)，所以 T < 4Md/(M+d)（参考形状是 1638）时二次形式更省。Triton 实现与 FP64 参考的相对误差和现有分块 kernel 相同（dr 2.1e-3、dv 3.1e-3、dg 1.0e-2、dw 1.9e-3）。
+
+**CPU 推理**（`run.c`，i7-13700KF，`make runomp`，约 1000 个位置的逐 token 处理）。新增精确稀疏执行 `-e sparse`：每 block 只读写地址非零的 cell，快速证据 S = U − wμ 和 n 按时间戳惰性衰减，与稠密递推逐 token 一致（`test_all.py` 在 50% 和 18% 地址密度下核对）。
+
+| 线程 | llama2.c stories42M | UnifiedLM 稠密递推 | UnifiedLM 精确稀疏 |
+|---:|---:|---:|---:|
+| 1 | 148 tok/s | 134 | 144 |
+| 8 | 378 | 365 | 493 |
+| 16 | 327 | 285 | 452 |
+
+（UnifiedLM 用的是 100M token 时的 checkpoint，速度与权重取值无关。）剩下的稠密部分是每 block 的 key 扫描（10 个 block 共 42 MB FP32）和所有模型都有的 LM head（65.5 MB）。

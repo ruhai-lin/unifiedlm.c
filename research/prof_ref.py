@@ -7,7 +7,8 @@ forward + backward in isolation (BF16 autocast, CUDA events), then the whole com
 
 Components of a UnifiedLM block:
   address   u -> r = relu(K u + b)^2 / (eps + sum)          (B,T,d) -> (B,T,M)
-  memory    kernel.unified_memory(r, v, g, w) -> q, fast    chunked fast read + evidence statistics (Triton)
+  memory    kernel.unified_memory(r, v, g, w) -> q, fast    fast read (quadratic, and chunked for comparison)
+                                                            + evidence statistics (Triton)
   static    (q * w) @ mu^T                                  (B,T,M) -> (B,T,d)
   value     W_v h
   quad      the fast read as ((q k^T) * D) v with cuBLAS    exact alternative to the chunked kernel's output
@@ -76,7 +77,11 @@ def main():
 
     rows = {}
     rows["address (K u, relu^2, normalize)"] = timed(fb(lambda u_: blk.code(u_), u))
-    rows["memory (chunked fast read + stats)"] = timed(fb(lambda r_, v_: unified_memory(r_, v_, g, w), r, v))
+    import kernel
+    kernel.FAST_READ = "quadratic"
+    rows["memory (quadratic fast read + stats)"] = timed(fb(lambda r_, v_: unified_memory(r_, v_, g, w), r, v))
+    kernel.FAST_READ = "chunked"
+    rows["  alt: memory, chunked fast read + stats"] = timed(fb(lambda r_, v_: unified_memory(r_, v_, g, w), r, v))
     rows["static ((q w) mu^T)"] = timed(fb(lambda q_: blk.mu(q_ * w), q))
     rows["value (W_v h)"] = timed(fb(lambda h_: blk.val(h_), x))
     rows["norm + conv"] = timed(fb(lambda x_: blk.conv(blk.norm(x_).transpose(1, 2))[..., :T].transpose(1, 2), x))
@@ -105,12 +110,13 @@ def main():
         print(f"{k_:46s} {v_:7.2f} ms fwd+bwd{share}")
     print(f"{'UnifiedLM block, components summed':46s} {blk_total:7.2f} ms")
 
-    # the whole model, compiled, one optimizer step
-    for name, mk in (("UnifiedLM", lambda: UnifiedLM(ModelArgs(dim=d, n_layers=args.L, hidden_dim=M, vocab_size=V,
-                                                                     max_seq_len=T))),
+    # the whole model, compiled, one optimizer step (fast read in quadratic form, then chunked)
+    mkU = lambda: UnifiedLM(ModelArgs(dim=d, n_layers=args.L, hidden_dim=M, vocab_size=V, max_seq_len=T))  # noqa: E731
+    for name, mk in (("UnifiedLM quadratic", mkU), ("UnifiedLM chunked", mkU),
                      ("llama2.c 8 layers", lambda: Transformer(LArgs(dim=d, n_layers=8, n_heads=d // 64,
                                                                      n_kv_heads=d // 64, vocab_size=V, multiple_of=32,
                                                                      max_seq_len=T)))):
+        kernel.FAST_READ = "chunked" if "chunked" in name else "quadratic"
         m = mk().to(dev)
         opt = torch.optim.AdamW(m.parameters(), lr=1e-4, fused=True)
         f = torch.compile(m)

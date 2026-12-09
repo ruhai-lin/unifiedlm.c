@@ -9,15 +9,25 @@ unified_memory(r, v, g, w) -> (q, fast), for every batch row and position t:
     fast_t = sum_{s<=t} lam^(t-s) (q_t . k_s) v_s
 
 The fast read is a causal linear attention with key dimension = slots, value dimension = dim and one
-scalar decay. The four products it needs (forward, dq, dk, dv) are the same chunked kernel `_la` with
-roles swapped and time optionally reversed. Matmul operands are bf16 with fp32 accumulation; the slot
-statistics c and q, and all gradients of them, stay fp32.
+scalar decay. Its four products (forward, dq, dk, dv) are computed in one of two exact forms:
+
+  chunked    the chunked kernel `_la` with roles swapped and time optionally reversed: per token
+             4 M d (read and update the M x d state) + C (M + d) multiply-adds for chunk length C;
+  quadratic  P = (q k^T) * D with D_ts = lam^(t-s) (s <= t), then P v, dP = (do v^T) * D, dP k, dP^T q,
+             P^T do, with the tiles above the diagonal skipped: per token about T (M + d) / 2.
+
+The quadratic form is cheaper while T < 4 M d / (M + d) (1638 at M=2048, d=512) and is used there; set
+UNIFIEDLM_FAST_READ=chunked or =quadratic to force one. Matmul operands are bf16 with fp32 accumulation; the
+slot statistics c and q, and all gradients of them, stay fp32 (dq and dk of the fast read are fp32 too).
 """
+import os
+
 import torch
 import triton
 import triton.language as tl
 
 CHUNK = 64
+FAST_READ = os.environ.get("UNIFIEDLM_FAST_READ", "auto")
 
 
 @triton.autotune(configs=[triton.Config({"BK": bk, "BV": bv}, num_warps=nw, num_stages=ns)
@@ -196,6 +206,87 @@ def _la(a, b, c, g, reverse=False, out_dtype=None):
     return o
 
 
+_QCFG = [triton.Config({"BT": bt, "BK": bk}, num_warps=nw, num_stages=ns)
+         for bt in (64, 128) for bk in (32, 64) for nw in (4, 8) for ns in (2, 3)]
+
+
+@triton.autotune(configs=_QCFG, key=["T", "K"])
+@triton.jit
+def _scores_kernel(a_ptr, b_ptr, p_ptr, g_ptr, T, K, BT: tl.constexpr, BK: tl.constexpr):
+    """p[t, s] = lam^(t-s) (a_t . b_s) for s <= t, bf16; tiles above the diagonal are not written (never read)."""
+    i, j, bb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    if j > i:
+        return
+    g = tl.load(g_ptr).to(tl.float32)
+    oi = i * BT + tl.arange(0, BT)
+    oj = j * BT + tl.arange(0, BT)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros([BT, BT], dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        mk = (k0 + ok) < K
+        a = tl.load(a_ptr + (bb * T + oi[:, None]) * K + k0 + ok[None, :], mask=(oi[:, None] < T) & mk[None, :], other=0.)
+        b = tl.load(b_ptr + (bb * T + oj[:, None]) * K + k0 + ok[None, :], mask=(oj[:, None] < T) & mk[None, :], other=0.)
+        acc += tl.dot(a, tl.trans(b))
+    diff = (oi[:, None] - oj[None, :]).to(tl.float32)
+    acc = acc * tl.where(diff >= 0, tl.exp(g * tl.maximum(diff, 0.)), 0.)
+    tl.store(p_ptr + (bb * T + oi[:, None]) * T + oj[None, :], acc.to(tl.bfloat16),
+             mask=(oi[:, None] < T) & (oj[None, :] < T))
+
+
+_ACFG = [triton.Config({"BT": bt, "BN": bn}, num_warps=nw, num_stages=ns)
+         for bt in (64, 128) for bn in (64, 128) for nw in (4, 8) for ns in (2, 3)]
+
+
+@triton.autotune(configs=_ACFG, key=["T", "N", "TRANS"])
+@triton.jit
+def _apply_kernel(p_ptr, x_ptr, o_ptr, T, N, TRANS: tl.constexpr, BT: tl.constexpr, BN: tl.constexpr):
+    """TRANS=0: o[t] = sum_{s<=t} p[t, s] x[s];  TRANS=1: o[s] = sum_{t>=s} p[t, s] x[t]  (p lower triangular)."""
+    i, n, bb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    oi = i * BT + tl.arange(0, BT)
+    on = n * BN + tl.arange(0, BN)
+    ot = tl.arange(0, BT)
+    acc = tl.zeros([BT, BN], dtype=tl.float32)
+    nt = tl.cdiv(T, BT)
+    if TRANS:
+        for jt in range(i, nt):
+            oj = jt * BT + ot
+            pt = tl.load(p_ptr + (bb * T + oj[None, :]) * T + oi[:, None], mask=(oj[None, :] < T) & (oi[:, None] < T)
+                         & (oj[None, :] >= oi[:, None]), other=0.)
+            x = tl.load(x_ptr + (bb * T + oj[:, None]) * N + on[None, :], mask=(oj[:, None] < T) & (on[None, :] < N),
+                        other=0.)
+            acc += tl.dot(pt, x)
+    else:
+        for jt in range(0, i + 1):
+            oj = jt * BT + ot
+            pt = tl.load(p_ptr + (bb * T + oi[:, None]) * T + oj[None, :], mask=(oi[:, None] < T) & (oj[None, :] < T)
+                         & (oj[None, :] <= oi[:, None]), other=0.)
+            x = tl.load(x_ptr + (bb * T + oj[:, None]) * N + on[None, :], mask=(oj[:, None] < T) & (on[None, :] < N),
+                        other=0.)
+            acc += tl.dot(pt, x)
+    tl.store(o_ptr + (bb * T + oi[:, None]) * N + on[None, :], acc.to(o_ptr.dtype.element_ty),
+             mask=(oi[:, None] < T) & (on[None, :] < N))
+
+
+def _scores(a, b, g):
+    B, T, K = a.shape
+    p = torch.empty(B, T, T, device=a.device, dtype=torch.bfloat16)
+    _scores_kernel[lambda m: (triton.cdiv(T, m["BT"]), triton.cdiv(T, m["BT"]), B)](a, b, p, g, T, K)
+    return p
+
+
+def _apply(p, x, trans, out_dtype):
+    B, T, N = x.shape
+    o = torch.empty(B, T, N, device=x.device, dtype=out_dtype)
+    _apply_kernel[lambda m: (triton.cdiv(T, m["BT"]), triton.cdiv(N, m["BN"]), B)](p, x, o, T, N, TRANS=trans)
+    return o
+
+
+def _quadratic(T, M, d):
+    if FAST_READ != "auto":
+        return FAST_READ == "quadratic"
+    return T < 4 * M * d / (M + d)
+
+
 class UnifiedMemory(torch.autograd.Function):
 
     @staticmethod
@@ -208,19 +299,30 @@ class UnifiedMemory(torch.autograd.Function):
         q16, k16 = torch.empty_like(r, dtype=torch.bfloat16), torch.empty_like(r, dtype=torch.bfloat16)
         _fwd_stats_kernel[(triton.cdiv(M, 64), B)](r, w.float().contiguous(), g1, q, c, q16, k16, T, M,
                                                     triton.cdiv(T, CHUNK), C=CHUNK, BM=64)
-        fast = _la(q16, k16, v16, g1, out_dtype=v.dtype)
-        ctx.save_for_backward(r, v16, g1, w, q, c, q16, k16)
+        if _quadratic(T, M, v.size(-1)):
+            P = _scores(q16, k16, g1)
+            fast = _apply(P, v16, False, v.dtype)
+        else:
+            P = None
+            fast = _la(q16, k16, v16, g1, out_dtype=v.dtype)
+        ctx.save_for_backward(r, v16, g1, w, q, c, q16, k16, P)
         return q, fast
 
     @staticmethod
     def backward(ctx, dq_out, dfast):
-        r, v16, g1, w, q, c, q16, k16 = ctx.saved_tensors
+        r, v16, g1, w, q, c, q16, k16, P = ctx.saved_tensors
         B, T, M = r.shape
         do16 = dfast.to(torch.bfloat16).contiguous()
         # fast read: fast = LA(q, k, v)
-        dq = _la(do16, v16, k16, g1, out_dtype=torch.float32)
-        dk = _la(v16, do16, q16, g1, reverse=True, out_dtype=torch.float32)
-        dv = _la(k16, q16, do16, g1, reverse=True, out_dtype=dfast.dtype)
+        if P is not None:
+            dP = _scores(do16, v16, g1)
+            dq = _apply(dP, k16, False, torch.float32)
+            dk = _apply(dP, q16, True, torch.float32)
+            dv = _apply(P, do16, True, dfast.dtype)
+        else:
+            dq = _la(do16, v16, k16, g1, out_dtype=torch.float32)
+            dk = _la(v16, do16, q16, g1, reverse=True, out_dtype=torch.float32)
+            dv = _la(k16, q16, do16, g1, reverse=True, out_dtype=dfast.dtype)
         # q = r / c, c = w + decayed cumsum of k (k = r shifted by one position)
         dr, dkt = torch.empty_like(r), torch.empty_like(r)
         dg = torch.zeros(1, device=r.device, dtype=torch.float32)
