@@ -66,6 +66,6 @@ stories42M 的训练预算（从 checkpoint 的 config 读出）：每步 131,07
 
 快速读取的二次形式已经接近张量核峰值：每 block 的 apply 约 86 GFLOP、1.35 ms（约 64 TFLOPS），scores 约 43 GFLOP、0.6 ms。剩下能省的只有 FLOP 本身。反向里 dq = dP·K、dk = dPᵀ·Q 的输出只有地址非零处（约 9%）真正被用到，但 64×64 的输出块没有全零的，参考形状下按块跳过最多省约 1.4 倍；M=16K 时 64 个 token 的并集只占约 20%，这条路才值得做。
 
-**GPU 递推解码 v1**（`research/infer_gpu.py`，PyTorch）。批量精确稀疏解码与 `forward_recurrent` 的 logits 最大差 2.3e-5（FP32）；同时带一个 K/V cache + SDPA 的 Llama 解码作对照。吞吐测试等空闲的 GPU。
+**GPU 递推解码**（`research/infer_gpu.py`）。v1 用 `nonzero` 和花式索引，每步每 block 两次主机同步，batch 1 只有十几 tok/s。v2（`FastDecoder`）没有主机同步：每 block 一个压缩 kernel 在核内求出精确的支撑列表（不截断到 top-A），一个标量 kernel 算衰减、n、τ 和读出系数，一个行 kernel 按 (序列, d 切片) 更新和读取状态行；整步用 CUDA graph 回放。与 `forward_recurrent` 的 logits 最大差 2e-5（FP32）。并行预填充用训练 kernel 处理提示，再用一个 GEMM 求出每个 cell 的 S、n 留给解码；预填充（bf16）加解码与精确递推的相对误差 2.3e-4。对照的 Llama 解码同样做成 CUDA graph（静态 K/V cache 加长度掩码），与 eager 版逐位一致。吞吐扫描见下一条。
 
 **学习率探针（300M token，WSD，2048 个验证窗口）。** 8e-3：1.1344；2e-3：1.1559。短预算下更大的学习率更好；正式训练用的 4e-3 在两者之间，稳定期里 8e-3 在 1500 步以后反而略差，所以长预算暂不改。
