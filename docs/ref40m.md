@@ -51,3 +51,13 @@ stories42M 的训练预算（从 checkpoint 的 config 读出）：每步 131,07
 | 16 | 327 | 285 | 452 |
 
 （UnifiedLM 用的是 100M token 时的 checkpoint，速度与权重取值无关。）剩下的稠密部分是每 block 的 key 扫描（10 个 block 共 42 MB FP32）和所有模型都有的 LM head（65.5 MB）。
+
+**训练时间去哪了**（干净的 GPU1，B=16，`research/prof_ref.py`、`research/prof_step.py`）。快速记忆改用二次形式后，整步吞吐：
+
+| M | 分块形式 | 二次形式 | 提升 |
+|---:|---:|---:|---:|
+| 2048（B=16） | 91.5K tok/s | 123.0K | 1.34 倍 |
+| 4096（B=16） | 52.3K | 75.6K | 1.45 倍 |
+| 8192（B=8） | 27.7K | 41.9K | 1.51 倍 |
+
+同卡同 batch 的 Llama-42M 是 179K（B=32 时 199K）。编译后一步的 CUDA 时间（参考形状）：UnifiedLM 132.5 ms，其中 GEMM 55.5、inductor 融合的逐元素与归约 29.5、快速记忆的 apply 13.5 和 scores 6.0、统计量 18.6、优化器 3.0；Llama-42M 91.0 ms，其中 GEMM 62.0、FlashAttention 9.1、逐元素 15.6。UnifiedLM 的 GEMM 反而更少，多出来的时间主要是 (B,T,M) 大小的 fp32 中间量（地址归一化 r、统计量 q、c 及其梯度）在显存里反复读写：每个 block 每步约 3.5 GB，统计量 kernel 已经跑到约 800 GB/s 的带宽上限。下一步是把地址归一化和统计量融合，只在显存里留下 bf16 的 s、q、k，预计每步省约 20 ms。
