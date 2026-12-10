@@ -4,7 +4,8 @@
      model computes the same function as the model it was installed on;
   2. the kernels against the float64 reference: output and the gradients of r, z, w, mu, log lam, for H from 1 to d
      (both the per-cell and the per-element reciprocal paths);
-  3. a whole tiny model with vecw installed: loss and the gradient of every parameter against a float64 model.
+  3. a whole tiny model with vecw installed: loss and the gradient of every parameter against a float64 model;
+  4. (CUDA) the grouped quadratic path (kernel.py per group of channels, bf16 operands) against float64.
 
 On CUDA by default; without a free GPU run on CPU through Triton's interpreter (small shapes):
   TRITON_INTERPRET=1 python research/test_vecw.py
@@ -24,6 +25,7 @@ from model import ModelArgs, UnifiedLM  # noqa: E402
 from test_all import dense_mix, reference_forward  # noqa: E402
 
 DEV = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
+vecw.ALGO = "scan"           # tests 1-3: the scan kernels; test 4 switches to the quadratic path
 
 
 def rel(a, b):
@@ -124,8 +126,32 @@ def test_model():
     assert abs(model.last_loss.item() - ref.last_loss.item()) < 1e-5 and worst[0] < 1e-4
 
 
+def test_quadratic():
+    B, T, M, D, H = 2, 300, 256, 128, 4
+    g = torch.Generator().manual_seed(3)
+    s = torch.randn(B, T, M, generator=g) - 0.8
+    z, w = torch.randn(B, T, D, generator=g), torch.rand(M, H, generator=g) * 6 + 0.3
+    mu, lg, eps = torch.randn(D, M, generator=g) * 0.5, torch.tensor(-0.05), torch.tensor(0.3)
+    gy = torch.randn(B, T, D, generator=g)
+
+    def ref(s, z, w, mu, lg):
+        a = F.relu(s) ** 2
+        return vecw.reference(a / (eps.double() + a.sum(-1, keepdim=True)), z, w, mu.t(), lg)
+    out = []
+    for fn, dev, dt in ((ref, "cpu", torch.float64), (lambda *a: vecw.grouped_quadratic(*a, eps.cuda()), "cuda", torch.float32)):
+        xs = [x.to(dev, dt).requires_grad_() for x in (s, z, w, mu, lg)]
+        y = fn(*xs)
+        (y.float() * gy.to(dev, y.dtype)).sum().backward()
+        out.append([y.detach().cpu()] + [x.grad.cpu() for x in xs])
+    errs = {n: rel(a, b) for n, a, b in zip(("y", "ds", "dz", "dw", "dmu", "dlog_lam"), out[1], out[0])}
+    print("grouped quadratic (bf16 operands) vs fp64: " + "  ".join(f"{n} {e:.1e}" for n, e in errs.items()))
+    assert max(errs.values()) < 2e-2, errs
+
+
 if __name__ == "__main__":
     test_h1_is_model_py()
     test_kernels()
     test_model()
+    if DEV == "cuda":
+        test_quadratic()
     print("ok")

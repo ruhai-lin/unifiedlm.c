@@ -19,17 +19,23 @@ Backward, with G(t) = dL/dS(t) direct = g_t r_t / (w + n_t) (g = dL/dy):
            Ln(t) = dn(t) + lam Ln(t+1) adds to dk and gives dlam through n = sum_t Ln(t) n(t-1).
 Neither backward scan needs S from the forward, so no state checkpoints are kept.
 
+For few groups the same function is cheaper through kernel.py: each group of channels is model.py's block with
+that group's w (fused address + T x T fast read on tensor cores), so H groups cost H score matrices. ALGO picks:
+  VECW_ALGO=auto (quadratic up to 8 groups, scan above) | quadratic | scan
+
   install(model, groups)    give every block a (M, groups) prior strength, initialised from its scalar log_w
 """
 import math
+import os
 import types
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-import os
+from kernel import fused_address_memory
 
 # cells x channels per program and warps, per kernel (forward, backward scan, backward reverse)
 TILES = {k: tuple(int(x) for x in os.environ.get(f"VECW_{k.upper()}", d).split(","))
@@ -238,11 +244,30 @@ def reference(r, z, w, mu_t, g):
     return torch.stack(ys, 1)
 
 
+ALGO = os.environ.get("VECW_ALGO", "auto")
+
+
+def grouped_quadratic(s, z, w, mu, g, eps):
+    """The same function as vecw_memory from the key scores s = K u + b: per group of channels, kernel.py's fused
+    address + fast read with that group's w. mu: (D, M) as nn.Linear stores it."""
+    D, H = z.size(-1), w.size(-1)
+    G = D // H
+    out = []
+    for h in range(H):
+        qw, fast = fused_address_memory(s, z[..., h * G:(h + 1) * G], g, w[:, h], eps)
+        out.append(F.linear(qw, mu[h * G:(h + 1) * G].to(qw.dtype)) + fast.to(qw.dtype))
+    return torch.cat(out, -1)
+
+
 def _forward(self, x):
     h = self.norm(x)
     T = h.size(1)
     u = self.conv(h.transpose(1, 2))[..., :T].transpose(1, 2)
-    y = vecw_memory(self.code(u), self.val(h), self._w(), self.mu.weight.t(), -self.log_rate.exp())
+    w, g = self._w(), -self.log_rate.exp()
+    if ALGO == "quadratic" or (ALGO == "auto" and w.size(-1) <= 8):
+        y = grouped_quadratic(self.key(u), self.val(h), w, self.mu.weight, g, self.log_eps.clamp(-10, 10).exp())
+    else:
+        y = vecw_memory(self.code(u), self.val(h), w, self.mu.weight.t(), g)
     return x + self.dropout(y.type_as(x))
 
 
