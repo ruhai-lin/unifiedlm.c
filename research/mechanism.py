@@ -16,6 +16,7 @@ How UnifiedLM uses context, measured on trained checkpoints without retraining, 
               N_eff = (sum_s b_s)^2 / sum_s b_s^2 with b_s = lam^(t-s) r_{s-1,i}.
   redund      How different the dynamic contents m_i = S_i / n_i of the cells read together are, and how similar their
               evidence profiles b_{.,i} over past positions are.
+  hdist       loss by distance to the target's previous occurrence with every forgetting horizon scaled, vs Llama.
   heads       research/vecw.py models: how different the channel groups' read patterns are, against Llama's heads.
 
   python research/mechanism.py <unified ckpt> <llama ckpt> --what attention,gain,interv,redund [--windows 32]
@@ -423,6 +424,32 @@ def story_example(um, lm, ntok=36):
 
 
 @torch.no_grad()
+def horizon_by_distance(um, lm, rows, nwin, scales=(0.5, 1.0, 2.0, 4.0)):
+    """Loss of UnifiedLM with every forgetting horizon scaled, split by how far back the target token last occurred
+    in the same story (first occurrence; repeats 1-7, 8-31, 32-127, 128+ back), next to Llama on the same tokens:
+    does a longer memory help the far repeats, and what does it cost the rest?"""
+    from diagnose_gap import classes
+    buckets = (("first occurrence", 0, 1), ("repeat 1-7 back", 1, 8), ("repeat 8-31 back", 8, 32),
+               ("repeat 32-127 back", 32, 128), ("repeat 128+ back", 128, 10 ** 9))
+    xs = rows[:nwin]
+    _, _, back = classes(xs)
+    back = torch.from_numpy(back.copy())
+    out = {}
+    for name, fn in [(f"unified horizon x{s_}", lambda x, s_=s_: ulm_blocks(um, x, hscale=s_)[0]) for s_ in scales] + \
+                    [("llama", lambda x: lm(x, x).float())]:
+        L = []
+        for wi in range(nwin):
+            xw = xs[wi].cuda()
+            L.append(F.cross_entropy(fn(xw[:-1][None])[0], xw[1:], reduction="none").cpu())
+        L = torch.stack(L)
+        out[name] = {b: L[(back >= lo) & (back < hi)].mean().item() for b, lo, hi in buckets}
+        out[name]["all"] = L.mean().item()
+        print(f"  {name:22s} " + "  ".join(f"{b} {v:.4f}" for b, v in out[name].items()), flush=True)
+    out["share"] = {b: ((back >= lo) & (back < hi)).float().mean().item() for b, lo, hi in buckets}
+    return out
+
+
+@torch.no_grad()
 def head_diversity(um, lm, rows, nwin=4, max_groups=16):
     """How different the read patterns of one block are: for research/vecw.py models (w of shape (M, H)) the implicit
     attention of each channel group, a_h(t,s) = lam^(t-s) sum_i r_ti r_(s-1)i / (w_ih + n_i(t)) (at most max_groups
@@ -522,6 +549,8 @@ def main():
                       f"cosine margin {margin:+.3f}  (chance {chance:.3f})")
     if "meanhead" in what:
         res["meanhead"] = meanhead_analysis(lm, rows)
+    if "hdist" in what:
+        res["horizon_by_distance"] = horizon_by_distance(um, lm, rows, min(args.windows, 32))
     if "heads" in what:
         res["heads"] = head_diversity(um, lm, rows)
         print("group cosine by block", {b: round(v, 3) for b, v in res["heads"]["unified_group_cos"].items()})

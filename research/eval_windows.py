@@ -21,7 +21,7 @@ from train import val_windows  # noqa: E402
 EDGES = (0, 64, 256, 512, 1024)
 
 
-def load(ckpt):
+def load(ckpt, device="cuda"):
     ck = torch.load(ckpt, map_location="cpu")
     c = ck["config"]
     if c.get("arch", "unified") in ("unified", "static"):
@@ -44,7 +44,7 @@ def load(ckpt):
         model, _, _ = baselines.build(c["arch"], c["hidden_dim"], c["dim"], c["n_layers"], 32000, c["seq_len"])
     state = {k.removeprefix("_orig_mod."): v for k, v in ck["model"].items()}
     model.load_state_dict(state)
-    return model.cuda().eval(), c
+    return model.to(device).eval(), c
 
 
 def main():

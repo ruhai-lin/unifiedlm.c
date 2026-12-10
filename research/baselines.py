@@ -10,6 +10,7 @@ UnifiedLM blocks, and the FFN width h chosen so that the total parameter count e
   llama2c      llama2.c's Transformer at its own shape (not matched), e.g. stories42M
   llama2c-parallel  the same with GPT-J/PaLM parallel blocks: attention and FFN both read the block input
   llama2c-1head     the same with one attention head of width d per layer
+  llama2c-1head-loop2  one head, and the whole layer stack applied twice with the same weights
   gdn          Gated DeltaNet from flash-linear-attention (needs the SSM_IMC_NATURE venv: fla 0.5.1), SwiGLU FFN,
                d/48 heads of key dim 48, expand_v 2, short conv
 All expose forward(tokens, targets) -> logits and .last_loss like UnifiedLM.
@@ -58,18 +59,38 @@ def _parallel_block(self, x, freqs_cos, freqs_sin):
     return x + self.attention.forward(self.attention_norm(x), freqs_cos, freqs_sin) + self.feed_forward.forward(self.ffn_norm(x))
 
 
+def _looped_forward(self, tokens, targets=None):
+    """llama_model.Transformer.forward with the layer stack applied self.loops times"""
+    h = self.dropout(self.tok_embeddings(tokens))
+    fc, fs = self.freqs_cos[:tokens.size(1)], self.freqs_sin[:tokens.size(1)]
+    for _ in range(self.loops):
+        for layer in self.layers:
+            h = layer(h, fc, fs)
+    h = self.norm(h)
+    if targets is not None:
+        logits = self.output(h)
+        self.last_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
+    else:
+        logits = self.output(h[:, [-1], :])
+        self.last_loss = None
+    return logits
+
+
 def build(arch, match_M, d=288, n_blocks=12, vocab=32000, seq_len=1024):
     """Returns (model, h, target params) with parameters matched to UnifiedLM(d, n_blocks, match_M).
     arch "llama2c" is not matched: llama2.c's own Transformer shape (d, n_blocks layers, d/64 heads, SwiGLU of
     width 4d*2/3 rounded up to 32), e.g. d=512, 8 layers = stories42M."""
-    if arch in ("llama2c", "llama2c-parallel", "llama2c-1head"):
+    if arch in ("llama2c", "llama2c-parallel", "llama2c-1head", "llama2c-1head-loop2"):
         from llama_model import ModelArgs, Transformer
-        heads = 1 if arch == "llama2c-1head" else d // 64
+        heads = 1 if arch.startswith("llama2c-1head") else d // 64
         model = Transformer(ModelArgs(dim=d, n_layers=n_blocks, n_heads=heads, n_kv_heads=heads, vocab_size=vocab,
                                       multiple_of=32, max_seq_len=seq_len))
         if arch == "llama2c-parallel":
             for layer in model.layers:
                 layer.forward = types.MethodType(_parallel_block, layer)
+        if arch.endswith("-loop2"):
+            model.loops = 2
+            model.forward = types.MethodType(_looped_forward, model)
         return model, None, sum(p.numel() for p in model.parameters())
     target = unified_params(d, n_blocks, match_M, vocab, seq_len)
     layers = n_blocks // 2
