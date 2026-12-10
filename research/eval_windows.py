@@ -33,6 +33,9 @@ def load(ckpt):
         addressing.install(model, c["addressing"], c.get("tau0", 4.0), c.get("beta0", 3.8))
         forgetting.install(model, c.get("forgetting", "block"), c.get("cell_param", "beta"), c.get("h_min", 4.0),
                            c.get("h_max"), c.get("seed", 1337), c.get("block_h0"))
+        if c.get("wgroups"):
+            import vecw
+            vecw.install(model, c["wgroups"])
         if c.get("arch") == "static":
             import ablations
             ablations.install_static(model)

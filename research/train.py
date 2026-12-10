@@ -110,7 +110,11 @@ def diagnostics(model, rows):
                 n = D @ k
                 w = layer._w()
                 out[f"lam/horizon_b{i}"] = H.item()
-                out[f"fast/share_b{i}"] = ((r * n / (w + n)).sum(-1) / mass.clamp_min(1e-12)).mean().item()
+                if w.dim() == 2:    # vecw: mean over channel groups of the per-group share
+                    sh = sum((r * n / (w[:, j] + n)).sum(-1) for j in range(w.size(1))) / w.size(1)
+                else:
+                    sh = (r * n / (w + n)).sum(-1)
+                out[f"fast/share_b{i}"] = (sh / mass.clamp_min(1e-12)).mean().item()
             out[f"addr/a90_b{i}"] = a90.mean().item()
             out[f"addr/a99_b{i}"] = a99.mean().item()
             out[f"addr/null_b{i}"] = (1 - mass).mean().item()
@@ -144,6 +148,8 @@ def main():
     p.add_argument("--block_h0", type=float, default=None, help="block mode: initial horizon (default 4T)")
     p.add_argument("--h_min", type=float, default=4.0)
     p.add_argument("--h_max", type=float, default=None)
+    p.add_argument("--wgroups", type=int, default=0,
+                   help="research/vecw.py: per-channel prior strength, H groups of channels per cell (0: scalar w)")
     p.add_argument("--recompute", type=int, default=0, help="1: recompute each block's memory in backward (+ fused CE)")
     p.add_argument("--tokens", type=float, default=2.5e8)
     p.add_argument("--batch_tokens", type=int, default=131072)
@@ -184,6 +190,9 @@ def main():
                                     max_seq_len=args.seq_len, prior=args.prior)).cuda()
         addressing.install(model, args.addressing, args.tau0, args.beta0)
         forgetting.install(model, args.forgetting, args.cell_param, args.h_min, args.h_max, args.seed, args.block_h0)
+        if args.wgroups:
+            import vecw
+            vecw.install(model, args.wgroups)
         if args.arch == "static":
             import ablations
             ablations.install_static(model)
@@ -205,7 +214,8 @@ def main():
     decay, no_decay = [], []
     for name, prm in model.named_parameters():
         is_mu = name.endswith("mu.weight")
-        (decay if prm.dim() >= 2 and (not is_mu or args.mu_wd) else no_decay).append(prm)
+        is_w = name.endswith("log_w")      # 2-D under --wgroups, never decayed (as the 1-D one)
+        (decay if prm.dim() >= 2 and not is_w and (not is_mu or args.mu_wd) else no_decay).append(prm)
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
                             lr=args.lr, betas=(args.beta1, args.beta2), fused=True)
 
