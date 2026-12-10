@@ -138,7 +138,8 @@ def main():
     p.add_argument("--hidden_dim", type=int, default=1024, help="cells per block (M)")
     p.add_argument("--seq_len", type=int, default=1024)
     p.add_argument("--prior", type=float, default=4.0)
-    p.add_argument("--arch", choices=["unified", "static", "llama", "llama-relu2", "llama2c", "gdn"], default="unified",
+    p.add_argument("--arch", choices=["unified", "static", "llama", "llama-relu2", "llama2c", "llama2c-parallel",
+                                       "llama2c-1head", "gdn"], default="unified",
                    help="baselines are parameter-matched to UnifiedLM with --hidden_dim cells per block")
     p.add_argument("--addressing", choices=["relu2", "softmax"], default="relu2")
     p.add_argument("--tau0", type=float, default=4.0)

@@ -8,10 +8,14 @@ UnifiedLM blocks, and the FFN width h chosen so that the total parameter count e
   llama        llama2.c Transformer (RoPE, SwiGLU FFN), d/48 heads
   llama-relu2  the same with a relu^2 FFN (two matrices), the control for sparse FFN execution
   llama2c      llama2.c's Transformer at its own shape (not matched), e.g. stories42M
+  llama2c-parallel  the same with GPT-J/PaLM parallel blocks: attention and FFN both read the block input
+  llama2c-1head     the same with one attention head of width d per layer
   gdn          Gated DeltaNet from flash-linear-attention (needs the SSM_IMC_NATURE venv: fla 0.5.1), SwiGLU FFN,
                d/48 heads of key dim 48, expand_v 2, short conv
 All expose forward(tokens, targets) -> logits and .last_loss like UnifiedLM.
 """
+import types
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -49,14 +53,23 @@ class _GDN(nn.Module):
         return logits
 
 
+def _parallel_block(self, x, freqs_cos, freqs_sin):
+    """x + attention(norm(x)) + FFN(norm(x)): the FFN no longer sees this layer's attention output"""
+    return x + self.attention.forward(self.attention_norm(x), freqs_cos, freqs_sin) + self.feed_forward.forward(self.ffn_norm(x))
+
+
 def build(arch, match_M, d=288, n_blocks=12, vocab=32000, seq_len=1024):
     """Returns (model, h, target params) with parameters matched to UnifiedLM(d, n_blocks, match_M).
     arch "llama2c" is not matched: llama2.c's own Transformer shape (d, n_blocks layers, d/64 heads, SwiGLU of
     width 4d*2/3 rounded up to 32), e.g. d=512, 8 layers = stories42M."""
-    if arch == "llama2c":
+    if arch in ("llama2c", "llama2c-parallel", "llama2c-1head"):
         from llama_model import ModelArgs, Transformer
-        model = Transformer(ModelArgs(dim=d, n_layers=n_blocks, n_heads=d // 64, n_kv_heads=d // 64, vocab_size=vocab,
+        heads = 1 if arch == "llama2c-1head" else d // 64
+        model = Transformer(ModelArgs(dim=d, n_layers=n_blocks, n_heads=heads, n_kv_heads=heads, vocab_size=vocab,
                                       multiple_of=32, max_seq_len=seq_len))
+        if arch == "llama2c-parallel":
+            for layer in model.layers:
+                layer.forward = types.MethodType(_parallel_block, layer)
         return model, None, sum(p.numel() for p in model.parameters())
     target = unified_params(d, n_blocks, match_M, vocab, seq_len)
     layers = n_blocks // 2
