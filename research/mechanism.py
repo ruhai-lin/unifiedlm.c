@@ -16,6 +16,7 @@ How UnifiedLM uses context, measured on trained checkpoints without retraining, 
               N_eff = (sum_s b_s)^2 / sum_s b_s^2 with b_s = lam^(t-s) r_{s-1,i}.
   redund      How different the dynamic contents m_i = S_i / n_i of the cells read together are, and how similar their
               evidence profiles b_{.,i} over past positions are.
+  heads       research/vecw.py models: how different the channel groups' read patterns are, against Llama's heads.
 
   python research/mechanism.py <unified ckpt> <llama ckpt> --what attention,gain,interv,redund [--windows 32]
 """
@@ -421,6 +422,47 @@ def story_example(um, lm, ntok=36):
             "llama": [[round(float(P[li, hi, t, s]), 4) for s in range(T)] for t in range(T)]}
 
 
+@torch.no_grad()
+def head_diversity(um, lm, rows, nwin=4, max_groups=16):
+    """How different the read patterns of one block are: for research/vecw.py models (w of shape (M, H)) the implicit
+    attention of each channel group, a_h(t,s) = lam^(t-s) sum_i r_ti r_(s-1)i / (w_ih + n_i(t)) (at most max_groups
+    groups, evenly spaced), against the 8 softmax heads of each Llama layer: mean cosine between the rows of two
+    different groups / heads for the same query (1 = one pattern), every 16th query from position 64."""
+    def pair_cos(P):
+        Pn = F.normalize(P, dim=-1)
+        H = P.size(0)
+        return float(np.mean([(Pn[i] * Pn[j]).sum(-1).mean().item() for i in range(H) for j in range(i + 1, H)]))
+    out_u, out_l, share = {}, {}, {}
+    for wi in range(nwin):
+        x = rows[wi, :-1][None].cuda()
+        T = x.size(1)
+        t = torch.arange(T, device=x.device)
+        causal = (t[:, None] >= t[None, :]).float()
+        qsel = torch.arange(64, T, 16, device=x.device)
+        h = um.tok_embeddings(x)
+        for bi, layer in enumerate(um.layers):
+            hn = layer.norm(h)
+            u = layer.conv(hn.transpose(1, 2))[..., :T].transpose(1, 2)
+            r = layer.code(u)[0].float()
+            k = F.pad(r, (0, 0, 1, 0))[:-1]
+            D = causal * torch.exp(-layer.log_rate.exp() * (t[:, None] - t[None, :]).clamp(min=0))
+            n = D @ k
+            w = layer._w()
+            w = w[:, None] if w.dim() == 1 else w
+            groups = torch.linspace(0, w.size(1) - 1, min(w.size(1), max_groups)).long().tolist()
+            A = torch.stack([((r[qsel] / (w[:, j] + n[qsel])) @ k.t()) * D[qsel] for j in groups])
+            if len(groups) > 1:
+                out_u.setdefault(bi, []).append(pair_cos(A))
+            share.setdefault(bi, []).append(A.sum(-1).mean(-1).tolist())
+            h = layer(h)
+        P = llama_attention(lm, x)
+        for li in range(P.size(0)):
+            out_l.setdefault(li, []).append(pair_cos(P[li][:, qsel]))
+    return {"unified_group_cos": {b: float(np.mean(v)) for b, v in out_u.items()},
+            "unified_group_share": {b: np.mean(v, 0).tolist() for b, v in share.items()},
+            "llama_head_cos": {l: float(np.mean(v)) for l, v in out_l.items()}}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("unified")
@@ -480,6 +522,10 @@ def main():
                       f"cosine margin {margin:+.3f}  (chance {chance:.3f})")
     if "meanhead" in what:
         res["meanhead"] = meanhead_analysis(lm, rows)
+    if "heads" in what:
+        res["heads"] = head_diversity(um, lm, rows)
+        print("group cosine by block", {b: round(v, 3) for b, v in res["heads"]["unified_group_cos"].items()})
+        print("llama head cosine by layer", {l: round(v, 3) for l, v in res["heads"]["llama_head_cos"].items()})
     if "story" in what:
         res["story"] = story_example(um, lm)
     Path(args.out).write_text(json.dumps(res, indent=1, default=float) + "\n")
