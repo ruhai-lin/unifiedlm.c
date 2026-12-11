@@ -16,6 +16,9 @@ How UnifiedLM uses context, measured on trained checkpoints without retraining, 
               N_eff = (sum_s b_s)^2 / sum_s b_s^2 with b_s = lam^(t-s) r_{s-1,i}.
   redund      How different the dynamic contents m_i = S_i / n_i of the cells read together are, and how similar their
               evidence profiles b_{.,i} over past positions are.
+  capacity    top-1 retrieval of strict induction sources vs how many past positions compete, ULM vs Llama.
+  coupling    static prior vs context mean of the read cells, and what the convex combination displaces.
+  rank        effective rank of the decayed write addresses and linear reconstruction of past values from the state.
   hdist       loss by distance to the target's previous occurrence with every forgetting horizon scaled, vs Llama.
   heads       research/vecw.py models: how different the channel groups' read patterns are, against Llama's heads.
 
@@ -450,6 +453,113 @@ def horizon_by_distance(um, lm, rows, nwin, scales=(0.5, 1.0, 2.0, 4.0)):
 
 
 @torch.no_grad()
+def capacity_analysis(um, lm, rows, nwin, t_buckets=((16, 64), (64, 256), (256, 1024)), min_back=0, max_back=32):
+    """Retrieval under interference, on natural text: for strict induction queries whose nearest source is at most
+    max_back tokens back (so forgetting changes little between buckets), is a true source the single past position
+    with the largest weight? Top-1 hit rate bucketed by the query position t, i.e. by how many past positions
+    compete: UnifiedLM blocks with their real implicit attention and with the raw address overlap r_t . r_(s-1)
+    (no forgetting, no evidence normalisation), against every Llama head (the best fixed head per layer reported)."""
+    acc = {}
+
+    def add(key, t, hit):
+        b = next((i for i, (lo, hi) in enumerate(t_buckets) if lo <= t < hi), None)
+        if b is not None:
+            acc.setdefault(key, [[] for _ in t_buckets])[b].append(hit)
+    for wi in range(nwin):
+        xw = rows[wi].cuda()
+        x = xw[:-1][None]
+        qs = [q for q in repeat_queries(xw.cpu(), strict=True) if min_back <= q[2] <= max_back]
+        if not qs:
+            continue
+        _, blocks = ulm_blocks(um, x, collect=True)
+        P = llama_attention(lm, x)
+        T = x.size(1)
+        tt = torch.tensor([q[0] for q in qs], device=x.device)
+        future = torch.arange(T, device=x.device)[None, :] > tt[:, None]
+        for bi, b in enumerate(blocks):
+            for name, m in (("full", b["a"][tt]), ("overlap", b["r"][tt] @ b["k"].t())):
+                top = m.masked_fill(future, -1.0).argmax(1).tolist()
+                for j, q in enumerate(qs):
+                    add(f"ulm_b{bi}_{name}", q[0], float(top[j] in q[1]))
+        for li in range(P.size(0)):
+            top = P[li][:, tt].argmax(-1).tolist()
+            for h in range(P.size(1)):
+                for j, q in enumerate(qs):
+                    add(f"llama_l{li}_h{h}", q[0], float(top[h][j] in q[1]))
+        del blocks, P
+        torch.cuda.empty_cache()
+    summary = {k: [float(np.mean(v)) if v else float("nan") for v in vals] for k, vals in acc.items()}
+    counts = [len(v) for v in next(iter(acc.values()))]
+    best = {}
+    for li in sorted({int(k.split("_")[1][1:]) for k in summary if k.startswith("llama")}):
+        heads = {k: v for k, v in summary.items() if k.startswith(f"llama_l{li}_")}
+        k = max(heads, key=lambda k: np.nanmean(heads[k]))
+        best[f"llama_l{li}_best"] = heads[k]
+    return {"buckets": t_buckets, "counts": counts, "unified": {k: v for k, v in summary.items() if k.startswith("ulm")},
+            "llama_best_head": best}
+
+
+@torch.no_grad()
+def coupling_analysis(um, rows, nwin=4, times=(255, 511, 767, 1023)):
+    """How the static prior mu_i and the context mean m_i = S_i / n_i of the cells read at time t relate, and what the
+    convex combination v_i = mu_i + p_i (m_i - mu_i), p_i = n_i / (w_i + n_i), does to the read: the cosine of mu_i and
+    m_i weighted by the dynamic read weight r_i p_i; the static output the context displaces, |sum r p mu|, against the
+    context's own contribution |sum r p m| and the full static read |sum r mu|; and the cosine of the displaced and
+    added parts (near 1: context acts as a small correction of the same knowledge; near 0: unrelated knowledge)."""
+    acc = {}
+    for wi in range(nwin):
+        xw = rows[wi].cuda()
+        _, blocks = ulm_blocks(um, xw[:-1][None], collect=True)
+        for bi, (b, layer) in enumerate(zip(blocks, um.layers)):
+            mu = layer.mu.weight.t().float()                                    # (M, d)
+            for t in times:
+                r, n, w = b["r"][t], b["n"][t], b["w"]
+                act = r > 0
+                S = (b["D"][t][:, None] * b["k"]).t()[act] @ b["v"]             # (A, d) context sums of the read cells
+                m = S / n[act].clamp_min(1e-12)[:, None]
+                pi = n[act] / (w[act] + n[act])
+                g = r[act] * pi                                                 # dynamic read weight per cell
+                cos = F.cosine_similarity(mu[act], m, dim=1)
+                disp = (g[:, None] * mu[act]).sum(0)
+                add = (g[:, None] * m).sum(0)
+                full = (r[act][:, None] * mu[act]).sum(0)
+                acc.setdefault(bi, []).append(((g * cos).sum().item() / g.sum().clamp_min(1e-12).item(),
+                                               disp.norm().item(), add.norm().item(), full.norm().item(),
+                                               F.cosine_similarity(disp, add, dim=0).item()))
+        del blocks
+        torch.cuda.empty_cache()
+    return {bi: np.mean(v, 0).tolist() for bi, v in sorted(acc.items())}
+
+
+@torch.no_grad()
+def history_rank(um, rows, nwin=4, t=1023, ages=((0, 16), (16, 64), (64, 256), (256, 1024)), ridge=1e-6):
+    """How much of the past the dynamic state still holds, before any read: the state at time t is
+    S = sum_s lam^(t-s) k_s v_s^T = K^T Lam V. Effective rank of Lam^(1/2) K (participation ratio of its singular values)
+    and the relative error of the best linear reconstruction of each past value v_s from S (ridge least squares),
+    by the age t - s. A small error means the information is in the state and only the read rule loses it."""
+    acc = {}
+    for wi in range(nwin):
+        xw = rows[wi].cuda()
+        _, blocks = ulm_blocks(um, xw[:-1][None], collect=True)
+        for bi, b in enumerate(blocks):
+            K = b["k"][:t + 1].double()                                          # (T, M) write addresses
+            lam = b["D"][t, :t + 1].double()                                     # (T,) decay to time t
+            V = b["v"][:t + 1].double()
+            B = lam[:, None] * K                                                 # rows lam^(t-s) k_s
+            S = B.t() @ V                                                        # (M, d) the state
+            sv = torch.linalg.svdvals(lam.sqrt()[:, None] * K)
+            pr = (sv.sum() ** 2 / (sv ** 2).sum()).item()
+            G = B @ B.t()                                                        # (T, T)
+            Vh = torch.linalg.solve(G + ridge * G.diagonal().mean() * torch.eye(G.size(0), device=G.device, dtype=G.dtype), B @ S)
+            err = ((Vh - V).norm(dim=1) / V.norm(dim=1).clamp_min(1e-12)).cpu()
+            age = t - torch.arange(t + 1)
+            acc.setdefault(bi, []).append([pr] + [err[(age >= lo) & (age < hi)].mean().item() for lo, hi in ages])
+        del blocks
+        torch.cuda.empty_cache()
+    return {bi: np.mean(v, 0).tolist() for bi, v in sorted(acc.items())}
+
+
+@torch.no_grad()
 def head_diversity(um, lm, rows, nwin=4, max_groups=16):
     """How different the read patterns of one block are: for research/vecw.py models (w of shape (M, H)) the implicit
     attention of each channel group, a_h(t,s) = lam^(t-s) sum_i r_ti r_(s-1)i / (w_ih + n_i(t)) (at most max_groups
@@ -549,6 +659,24 @@ def main():
                       f"cosine margin {margin:+.3f}  (chance {chance:.3f})")
     if "meanhead" in what:
         res["meanhead"] = meanhead_analysis(lm, rows)
+    if "capacity" in what:
+        far = "far" in what
+        res["capacity_far" if far else "capacity"] = c = capacity_analysis(
+            um, lm, rows, min(args.windows, 32), t_buckets=((64, 256), (256, 1024)) if far else ((16, 64), (64, 256), (256, 1024)),
+            min_back=64 if far else 0, max_back=1024 if far else 32)
+        print("queries per t bucket", c["counts"], c["buckets"])
+        for k, v in list(c["unified"].items()) + list(c["llama_best_head"].items()):
+            print(f"  {k:24s} " + " ".join(f"{x:.3f}" for x in v), flush=True)
+    if "coupling" in what:
+        res["coupling"] = cp = coupling_analysis(um, rows)
+        print("block: cos(mu, m) | |displaced static| |added context| |full static| | cos(displaced, added)")
+        for bi, (c, ds, ad, fu, cd) in cp.items():
+            print(f"  {bi}: {c:+.3f} | {ds:.3f} {ad:.3f} {fu:.3f} | {cd:+.3f}", flush=True)
+    if "rank" in what:
+        res["history_rank"] = hr = history_rank(um, rows)
+        print("block: effective rank of the decayed write addresses | reconstruction error by age 0-15, 16-63, 64-255, 256+")
+        for bi, v in hr.items():
+            print(f"  {bi}: {v[0]:7.1f} | " + " ".join(f"{e:.3f}" for e in v[1:]), flush=True)
     if "hdist" in what:
         res["horizon_by_distance"] = horizon_by_distance(um, lm, rows, min(args.windows, 32))
     if "heads" in what:
